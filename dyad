@@ -1,0 +1,187 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+
+repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+workspace_dir=${DYAD_WORKSPACE:-$repo_dir/workspace}
+tools_dir=${DYAD_TOOLS_PATH:-$workspace_dir/deps/toolchains}
+py_env=${DYAD_PYTHON_ENV:-$workspace_dir/env/python}
+
+export DYAD_WORKSPACE="$workspace_dir"
+export PYTHONPYCACHEPREFIX="$workspace_dir/env/pycache"
+export PIP_CACHE_DIR="$workspace_dir/env/pip-cache"
+export TMPDIR="$workspace_dir/env/tmp"
+export TMP="$TMPDIR"
+export TEMP="$TMPDIR"
+
+mkdir -p "$workspace_dir/env/tmp" "$workspace_dir/env/pycache" "$workspace_dir/env/pip-cache"
+
+py_bin=""
+if [ -x "$py_env/bin/python" ]; then
+    py_bin="$py_env/bin/python"
+elif [ -n "${ESP_VENV:-}" ] && [ -x "$ESP_VENV/bin/python" ]; then
+    py_bin="$ESP_VENV/bin/python"
+elif [ -x "$HOME/tools/esp-venv/bin/python" ]; then
+    py_bin="$HOME/tools/esp-venv/bin/python"
+else
+    py_bin=$(command -v python3 || true)
+fi
+
+add_path_if_dir() {
+    if [ -d "$1" ]; then
+        PATH="$1:$PATH"
+        export PATH
+    fi
+}
+
+# Prefer workspace pinned toolchains, then fall back to $HOME/tools.
+for d in "$tools_dir"/tools/xtensa-esp-elf/*/xtensa-esp-elf/bin; do
+    if [ -d "$d" ]; then add_path_if_dir "$d"; break; fi
+done
+for d in "$tools_dir"/tools/qemu-xtensa/*/qemu/bin; do
+    if [ -d "$d" ]; then add_path_if_dir "$d"; break; fi
+done
+if ! command -v xtensa-esp32s3-elf-gcc >/dev/null 2>&1; then
+    add_path_if_dir "$HOME/tools/xtensa-esp-elf/bin"
+fi
+if ! command -v qemu-system-xtensa >/dev/null 2>&1; then
+    add_path_if_dir "$HOME/tools/qemu/bin"
+fi
+if [ -n "$py_bin" ]; then
+    add_path_if_dir "$(dirname -- "$py_bin")"
+fi
+
+detect_port() {
+    if [ -n "${DYAD_PORT:-}" ]; then
+        printf '%s\n' "$DYAD_PORT"
+        return 0
+    fi
+    for p in /dev/ttyACM* /dev/ttyUSB*; do
+        if [ -e "$p" ]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+print_env() {
+    et_ver="MISSING"
+    if [ -n "$py_bin" ]; then
+        et_out=$("$py_bin" -m esptool version 2>/dev/null || true)
+        if [ -n "$et_out" ]; then
+            et_ver=$(printf '%s\n' "$et_out" | head -n1)
+        fi
+    fi
+    port_out=$(detect_port || true)
+    printf 'dyad workspace: %s\n' "$workspace_dir"
+    printf '  tools:   %s\n' "$tools_dir"
+    printf '  python3: %s\n' "${py_bin:-MISSING}"
+    printf '  gcc:     %s\n' "$(command -v xtensa-esp32s3-elf-gcc || echo MISSING)"
+    printf '  esptool: %s\n' "$et_ver"
+    printf '  qemu:    %s\n' "$(command -v qemu-system-xtensa || echo MISSING)"
+    printf '  picocom: %s\n' "$(command -v picocom || echo MISSING)"
+    printf '  port:    %s\n' "${port_out:-none detected}"
+}
+
+cmd=${1:-help}
+if [ $# -gt 0 ]; then shift; fi
+
+case "$cmd" in
+    setup)
+        exec python3 "$repo_dir/tools/setup_workspace.py" "$@"
+        ;;
+    env|info|status)
+        print_env
+        ;;
+    test)
+        exec make -C "$repo_dir/tests" clean run
+        ;;
+    build)
+        exec make -C "$repo_dir" PYTHON="$py_bin" image "$@"
+        ;;
+    build-qemu)
+        make -C "$repo_dir" distclean
+        exec make -C "$repo_dir" PYTHON="$py_bin" image EXTRA_CFLAGS="-DCONFIG_QUAD_PSRAM=1 -DCONFIG_QEMU_PSRAM=1" "$@"
+        ;;
+    qemu-test)
+        exec make -C "$repo_dir" PYTHON="$py_bin" qemu-test "$@"
+        ;;
+    sign)
+        exec "$py_bin" "$repo_dir/tools/secure_image.py" "$@"
+        ;;
+    cert)
+        exec "$py_bin" "$repo_dir/tools/app_sign.py" cert "$@"
+        ;;
+    sign-app)
+        exec "$py_bin" "$repo_dir/tools/app_sign.py" sign-app "$@"
+        ;;
+    flash)
+        port=""
+        image="$repo_dir/build/flash.bin"
+        baud="${DYAD_BAUD:-460800}"
+        stub_opt=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -p|--port)
+                    port=$2; shift 2 ;;
+                -b|--baud)
+                    baud=$2; shift 2 ;;
+                --no-stub)
+                    stub_opt="--no-stub"; shift ;;
+                /dev/*)
+                    port=$1; shift ;;
+                *)
+                    image=$1; shift ;;
+            esac
+        done
+        if [ -z "$port" ]; then
+            port=$(detect_port || true)
+        fi
+        if [ -z "$port" ]; then
+            echo "No serial port detected; pass port explicitly: ./dyad flash /dev/ttyACM0" >&2
+            exit 1
+        fi
+        if [ ! -f "$image" ]; then
+            echo "Missing image '$image'; run ./dyad build first." >&2
+            exit 1
+        fi
+        if [ -n "$stub_opt" ]; then
+            exec "$py_bin" -m esptool --chip esp32s3 -p "$port" -b "$baud" --no-stub write-flash 0x0 "$image"
+        fi
+        exec "$py_bin" -m esptool --chip esp32s3 -p "$port" -b "$baud" write-flash 0x0 "$image"
+        ;;
+    console)
+        port=${1:-$(detect_port || true)}
+        baud=${2:-115200}
+        if [ -z "$port" ]; then
+            echo "No serial port detected; pass port explicitly: ./dyad console /dev/ttyACM0" >&2
+            exit 1
+        fi
+        exec picocom -b "$baud" "$port"
+        ;;
+    ctl)
+        exec "$py_bin" "$repo_dir/tools/dyadctl.py" "$@"
+        ;;
+    dashboard)
+        exec "$py_bin" "$repo_dir/tools/dashboard.py" "$@"
+        ;;
+    *)
+        cat <<'EOF'
+Usage: ./dyad <command> [args]
+  setup [--with-qemu|--all|--offline|--status]  Create workspace venv and install pinned toolchain
+  env                                           Show resolved workspace/tool/port paths
+  test                                          Run native host unit tests
+  build                                         Build standalone 4 MiB image (build/flash.bin)
+  build-qemu                                    Build QEMU image with PSRAM simulation flag
+  qemu-test                                     Build and run QEMU smoke test
+  sign <args...>                                Sign and optionally encrypt a 4 MiB flash image
+  cert <args...>                                Issue an eFuse-anchored app-signing certificate
+  sign-app <args...>                            Sign an ELF binary with a delegated app-signing key
+  flash [port] [image] [--no-stub] [-b baud]    Flash build/flash.bin (or a signed image)
+  console [port] [baud]                         Open picocom serial console (default 115200)
+  ctl <args...>                                 Run tools/dyadctl.py with workspace Python
+  dashboard [args...]                           Run tools/dashboard.py with workspace Python
+EOF
+        ;;
+esac

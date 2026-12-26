@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+import argparse, struct, sys, time
+
+HOST_MAGIC0 = 0xA5
+HOST_MAGIC1 = 0x5A
+
+HC_PING       = 0x01
+HC_SYSINFO    = 0x02
+HC_MEMINFO    = 0x04
+HC_LOG_READ   = 0x05
+HC_REBOOT     = 0x06
+HC_POWER_CTL  = 0x07
+HC_USB_STATE  = 0x08
+HC_USB_MODE   = 0x09
+HC_PM_STATE   = 0x0a
+HC_PM_POLICY  = 0x0b
+HC_PM_DELAY   = 0x0c
+HC_CRASH      = 0x0d
+USB_MODES = ("cdc", "hid", "msc", "vendor")
+HC_FS_OPEN    = 0x10
+HC_FS_WRITE   = 0x12
+HC_FS_CLOSE   = 0x13
+HC_FS_UNLINK  = 0x15
+HC_EXEC       = 0x20
+HC_WAITPID    = 0x21
+HC_EXEC_PEER  = 0x23
+HC_EXEC_AUTO  = 0x24
+HC_EXEC_MIGRATABLE = 0x25
+HC_EXEC_PROTECTED = 0x26
+HC_LINK_STATS = 0x40
+
+def crc16_ccitt(data: bytes, crc: int = 0) -> int:
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xffff if crc & 0x8000 else (crc << 1) & 0xffff
+    return crc
+
+def frame(cmd: int, payload: bytes = b"") -> bytes:
+    if len(payload) > 1272: raise ValueError("payload too large")
+    hdr = struct.pack("<BBBBH", HOST_MAGIC0, HOST_MAGIC1, cmd, 0, len(payload))
+    crc = crc16_ccitt(hdr + payload)
+    return hdr + payload + struct.pack("<H", crc)
+
+def read_exact(ser, count):
+    data = bytearray()
+    while len(data) < count:
+        chunk = ser.read(count - len(data))
+        if not chunk: raise TimeoutError("incomplete host response")
+        data.extend(chunk)
+    return bytes(data)
+
+def xfer(ser, cmd: int, payload: bytes = b""):
+    packet = frame(cmd, payload)
+    if ser.write(packet) != len(packet): raise IOError("short host write")
+    prefix = bytes((HOST_MAGIC0, HOST_MAGIC1))
+    previous = b""
+    for _ in range(8192):
+        current = read_exact(ser, 1)
+        if previous + current == prefix: break
+        previous = current
+    else:
+        raise RuntimeError("response frame not found")
+    hdr = prefix + read_exact(ser, 4)
+    rcmd, flags, plen = struct.unpack("<BBH", hdr[2:6])
+    if rcmd != cmd or not flags & 0x80 or plen > 1272:
+        raise RuntimeError("invalid response metadata")
+    data = read_exact(ser, plen)
+    got = struct.unpack("<H", read_exact(ser, 2))[0]
+    if got != crc16_ccitt(hdr + data): raise RuntimeError("CRC mismatch")
+    if flags & 0x40:
+        error = struct.unpack("<i", data)[0] if len(data) == 4 else "unknown"
+        raise RuntimeError(f"device rejected command {cmd:#x}: {error}")
+    return rcmd, flags, data
+
+def upload(ser, source, remote):
+    if not remote or len(remote.encode()) > 95 or "\0" in remote: raise ValueError("invalid remote path")
+    _, _, data = xfer(ser, HC_FS_OPEN, struct.pack("<i", 0x0601) + remote.encode())
+    fd = struct.unpack("<i", data)[0]
+    if fd < 0: raise IOError(f"open failed: {fd}")
+    sent = 0
+    try:
+        while chunk := source.read(1024):
+            _, _, data = xfer(ser, HC_FS_WRITE, struct.pack("<i", fd) + chunk)
+            if struct.unpack("<i", data)[0] != len(chunk): raise IOError("short filesystem write")
+            sent += len(chunk)
+    except BaseException:
+        try:
+            xfer(ser, HC_FS_CLOSE, struct.pack("<i", fd))
+        except Exception:
+            pass
+        raise
+    xfer(ser, HC_FS_CLOSE, struct.pack("<i", fd))
+    return sent
+
+def pm_state(data):
+    if len(data) < 64 or (len(data) - 32) % 32 != 0: raise ValueError("invalid PM snapshot size")
+    count = (len(data) - 32) // 32
+    head = dict(zip(("version", "cpu_mhz", "min_mhz", "max_mhz", "governor",
+                     "idle_mask", "idle_delay_ms", "cstate"), struct.unpack_from("<8I", data)))
+    if head["version"] not in (1, 2): raise ValueError(f"unknown PM ABI version {head['version']}")
+    head["units"] = []
+    for index in range(count):
+        name, refs, enabled, policy, resumes, suspends = struct.unpack_from("<12s5I", data, 32 + index * 32)
+        head["units"].append(dict(id=index, name=name.split(b"\0")[0].decode("ascii"),
+                                 refs=refs, enabled=enabled, policy=policy,
+                                 resumes=resumes, suspends=suspends))
+    return head
+
+def main():
+    p = argparse.ArgumentParser(description="dyad host control CLI")
+    p.add_argument("--port", "-p", required=True)
+    p.add_argument("--baud", "-b", type=int, default=115200)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("ping")
+    sub.add_parser("info")
+    sub.add_parser("mem")
+    sub.add_parser("crash")
+    lg = sub.add_parser("log")
+    lg.add_argument("--all", action="store_true", help="drain the entire log ring buffer")
+    sub.add_parser("reboot")
+    fl_cmd = sub.add_parser("flash")
+    fl_cmd.add_argument("image", help="image binary to flash via esptool")
+    fl_cmd.add_argument("--offset", default="0x0", help="flash offset (default 0x0)")
+    fl_cmd.add_argument("--flash-baud", type=int, default=460800)
+    pm = sub.add_parser("pm")
+    pm.add_argument("--unit", type=int, choices=range(24))
+    pm.add_argument("--policy", choices=("auto", "on"))
+    pm.add_argument("--delay", type=int)
+    pm.add_argument("--governor", choices=("performance", "ondemand", "powersave", "conservative", "loadutil", "userspace"))
+    usb = sub.add_parser("usb")
+    usb.add_argument("mode", nargs="?", choices=USB_MODES)
+    up = sub.add_parser("upload")
+    up.add_argument("local")
+    up.add_argument("remote")
+    ex = sub.add_parser("exec")
+    ex.add_argument("path")
+    ex.add_argument("--protected", action="store_true")
+    w = sub.add_parser("wait")
+    w.add_argument("pid", type=int)
+    w.add_argument("--timeout", type=float, default=30.0)
+    rm = sub.add_parser("rm")
+    rm.add_argument("path")
+    a = p.parse_args()
+
+    if a.cmd == "flash":
+        import subprocess
+        cmd = [sys.executable, "-m", "esptool", "--chip", "esp32s3",
+               "-p", a.port, "-b", str(a.flash_baud), "write-flash", a.offset, a.image]
+        print("+", " ".join(cmd))
+        subprocess.run(cmd, check=True)
+        return
+
+    import serial
+    with serial.Serial(a.port, a.baud, timeout=2.0) as ser:
+        if a.cmd == "ping":
+            _, fl, d = xfer(ser, HC_PING)
+            print(d.decode(errors="replace"), f"(err={bool(fl & 0x40)})")
+        elif a.cmd == "info":
+            _, _, d = xfer(ser, HC_SYSINFO)
+            k, v, b, cpus, secure, nprocs, mhz, temp, l0, l1, cstate, up = struct.unpack_from("<16s16s32sBBHHhBBBxI", d, 0)
+            kernel = k.split(b'\x00', 1)[0].decode()
+            version = v.split(b'\x00', 1)[0].decode()
+            print(f"{kernel} {version} "
+                  f"cpus={cpus} secure=0x{secure:x} procs={nprocs} mhz={mhz} uptime={up}ms")
+        elif a.cmd == "mem":
+            _, _, d = xfer(ser, HC_MEMINFO)
+            it, ifree, pt, pfree = struct.unpack_from("<IIII", d, 0)
+            print(f"internal: {ifree}/{it} bytes free | psram: {pfree}/{pt} bytes free")
+        elif a.cmd == "crash":
+            _, _, d = xfer(ser, HC_CRASH)
+            sys.stdout.write(d.decode(errors="replace"))
+        elif a.cmd == "log":
+            for _ in range(64 if a.all else 1):
+                _, _, d = xfer(ser, HC_LOG_READ)
+                if not d:
+                    break
+                sys.stdout.write(d.decode(errors="replace"))
+        elif a.cmd == "pm":
+            import json
+            if (a.unit is None) != (a.policy is None): p.error("--unit and --policy are required together")
+            if a.delay is not None and not (0 <= a.delay <= 0xFFFFFFFF): p.error("--delay must be in 0..4294967295")
+            if a.unit is not None:
+                xfer(ser, HC_PM_POLICY, bytes((a.unit, ("auto", "on").index(a.policy))))
+            if a.delay is not None:
+                xfer(ser, HC_PM_DELAY, struct.pack("<I", a.delay))
+            if a.governor is not None:
+                gov_names = ("performance", "ondemand", "powersave", "conservative", "loadutil", "userspace")
+                xfer(ser, HC_POWER_CTL, struct.pack("<iI", 1, gov_names.index(a.governor)))
+            print(json.dumps(pm_state(xfer(ser, HC_PM_STATE)[2]), indent=2))
+        elif a.cmd == "usb":
+            if a.mode is not None:
+                xfer(ser, HC_USB_MODE, bytes((USB_MODES.index(a.mode),)))
+            _, _, data = xfer(ser, HC_USB_STATE)
+            mode, connected, suspended, vbus, rx, tx = struct.unpack("<BBBBII", data)
+            mname = USB_MODES[mode] if mode < len(USB_MODES) else f"unknown({mode})"
+            print(f"mode={mname} connected={connected} suspended={suspended} vbus={vbus} rx={rx} tx={tx}")
+        elif a.cmd == "reboot":
+            xfer(ser, HC_REBOOT)
+            print("rebooting")
+        elif a.cmd == "upload":
+            with open(a.local, "rb") as source:
+                sent = upload(ser, source, a.remote)
+            print(f"uploaded {sent} bytes -> {a.remote}")
+        elif a.cmd == "exec":
+            if not a.path or len(a.path.encode()) > 95 or "\0" in a.path:
+                p.error("invalid executable path")
+            command = HC_EXEC_PROTECTED if a.protected else HC_EXEC
+            _, fl, d = xfer(ser, command, a.path.encode())
+            pid = struct.unpack("<i", d)[0]
+            print(f"pid={pid} err={bool(fl & 0x40)}")
+        elif a.cmd == "wait":
+            deadline = time.monotonic() + a.timeout
+            while time.monotonic() < deadline:
+                _, _, data = xfer(ser, HC_WAITPID, struct.pack("<i", a.pid))
+                pid, status = struct.unpack("<ii", data)
+                if pid:
+                    print(f"pid={pid} exit={status}")
+                    break
+                time.sleep(0.05)
+            else:
+                raise TimeoutError(f"process {a.pid} did not exit")
+        elif a.cmd == "rm":
+            if not a.path or len(a.path.encode()) > 95 or "\0" in a.path:
+                p.error("invalid path")
+            _, fl, _ = xfer(ser, HC_FS_UNLINK, a.path.encode())
+            print(f"rm {a.path} err={bool(fl & 0x40)}")
+
+if __name__ == "__main__":
+    main()

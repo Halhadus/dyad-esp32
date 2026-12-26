@@ -1,0 +1,16 @@
+* text=auto eol=lf
+
+*.c text diff=c
+*.h text diff=c
+*.S text
+*.py text diff=python
+*.sh text eol=lf
+*.md text diff=markdown
+*.ld text
+
+*.bin binary
+*.elf binary
+*.a binary
+*.o binary
+*.gz binary
+*.png binary

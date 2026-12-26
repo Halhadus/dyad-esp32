@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dyad Control</title><link rel="stylesheet" href="style.css"><script src="app.js" defer></script></head>
+<body>
+<header><div><h1>Dyad Control</h1><span id="connection" role="status">Disconnected</span></div><button id="connect">Connect board</button></header>
+<main>
+<p id="error" role="alert" hidden></p>
+<section aria-labelledby="overview"><h2 id="overview">Board</h2><div class="metrics"><div>Firmware<strong id="firmware">—</strong></div><div>CPU cores<strong id="topology">—</strong></div><div>CPU<strong id="frequency">—</strong></div><div>Free internal RAM<strong id="memory">—</strong></div></div></section>
+<section aria-labelledby="power"><h2 id="power">Power management</h2>
+<form id="power-form"><label>Governor<select id="governor"><option value="1">On demand</option><option value="0">Performance</option><option value="2">Power save</option><option value="3">Conservative</option><option value="4">Loadutil</option><option value="5">Userspace</option></select></label><label>Autosuspend delay (ms)<input id="delay" type="number" min="1" max="60000" value="20" required></label><button type="submit">Apply settings</button></form>
+<p id="pm-summary">Connect a board to read its power state.</p>
+<div class="table"><table><thead><tr><th>Peripheral</th><th>Clock</th><th>Users</th><th>Resumes</th><th>Suspends</th><th>Policy</th></tr></thead><tbody id="units"></tbody></table></div>
+<p class="hint">Auto suspends an idle peripheral after its last user releases it. Keep on holds its clock. USB sessions retain their references while active.</p></section>
+<section aria-labelledby="files"><h2 id="files">Applications</h2>
+<form id="upload-form"><label>Local ELF<input id="file" type="file" accept=".elf" required></label><label>Board path<input id="upload-path" value="/bin/application.elf" maxlength="95" required></label><button type="submit">Upload ELF</button></form>
+<form id="exec-form"><label>Executable path<input id="exec-path" value="/bin/hello.elf" maxlength="95" required></label><label>Launch mode<select id="exec-mode"><option value="32">Standard</option><option value="38">Protected</option></select></label><button type="submit">Run</button></form>
+<form id="wait-form"><label>Process ID<input id="pid" type="number" min="1" max="2147483647" required></label><button type="submit">Read exit status</button></form>
+<p id="application-result" role="status"></p>
+<p class="hint">Secure Boot accepts executables included in the signed firmware allowlist.</p></section>
+<section aria-labelledby="usb"><h2 id="usb">USB device mode</h2><form id="usb-form"><label>Mode<select id="usb-mode"><option value="0">Serial/JTAG CDC</option><option value="1">Generic HID</option><option value="2">Mass storage RAM disk</option><option value="3">Vendor bulk</option></select></label><button type="submit">Switch USB mode</button></form><p class="hint">Connect through UART0 to switch modes. Changing the shared USB PHY disconnects the USB console.</p></section>
+<section aria-labelledby="logs-title"><div class="section-head"><h2 id="logs-title">Kernel log</h2><button id="clear-log" type="button">Clear display</button></div><pre id="logs" tabindex="0" aria-live="off"></pre></section>
+</main><footer>Live device control over Web Serial. Use a desktop Chromium browser on localhost. Hardware state is read from the connected firmware.</footer>
+</body></html>

@@ -1,0 +1,53 @@
+# Build outputs and local workspace
+/build/
+/workspace/
+*.o
+*.d
+*.a
+*.elf
+*.bin
+*.map
+*.tar.gz
+*.sha256
+
+# Compiled host tests
+/tests/test_host_sim
+/tests/test_rpc
+/tests/test_vfs
+/tests/test_elf
+/tests/test_link
+/tests/test_arb
+/tests/test_subsystems
+/tests/test_console_uio
+/tests/test_comm_mmio
+/tests/test_coproc_lazy
+/tests/test_coproc_eager
+/tests/test_kernel_subsystems
+/tests/test_platform_ext
+/tests/test_cap_ext
+/tests/test_hw_obj
+/tests/test_core_subsystems
+/tests/test_hw_periph
+/tests/test_hw_media
+/tests/test_ext4
+/tests/test_hw_coreext
+/tests/test_hw_abi9
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.venv/
+
+# Keys and local signing material
+*.pem
+*.key
+*.der
+*digest*.bin
+*xts*.bin
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store

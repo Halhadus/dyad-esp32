@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to `dyad-esp32` are documented in this file.
+Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
+
+## [0.9.0] - 2026-12-26
+
+### Added
+- Standalone single-device dual-core SMP kernel (`stage0`, `kernel`, `sdk`, `dyadsh`, `dyadctl`) targeting ESP32-S3 (Xtensa LX7).
+- Single-kernel 4 MiB flash layout (`stage0` at `0x000000`, `kernel` at `0x010000`, LittleFS `rootfs` 3264 KiB at `0x0d0000`) to maximize usable filesystem space.
+- Optional `/etc/autostart` plain-text boot-time program runner (skipped in safe mode) with `autostart [path]` and `bootinfo` shell commands.
+- Full ESP32-S3 peripheral driver suite: GDMA (5 TX / 5 RX channels with IRQs across all 10 direction channels), SPI2/3, UART0–2, UHCI0, I2C0/1, RTC I2C, TWAI (CAN 2.0), SDMMC, USB Serial/JTAG, USB OTG (TinyUSB device + DWC2 host), I2S0/1, LCD/CAM, SAR ADC + touch sensor, MCPWM0/1, LEDC, Sigma-Delta, PCNT, RMT, GPIO/IO MUX, SYSTIMER, GPTimer, Watchdogs, Brownout, RTC, and ULP-FSM/RISC-V.
+- Hardware cryptography and security primitives: TRNG with NIST SP 800-90B RCT/APT checks, AES-128/256 (ECB/CBC/CTR/OFB/CFB8/CFB128/GCM), SHA-1/224/256/384/512/512-224/512-256, RSA up to 4096-bit, HMAC-SHA256, Digital Signature, read-only eFuse decoder, PMS/World Controller integration, Secure Boot V2 RSA-3072 verification, and AES-XTS flash encryption packaging.
+- Pluggable wireless radio ABI (`DYAD_RADIO_LOAD_FW`) with power control, coexistence hooks, calibration state, software loopback, and external RF firmware staging.
+- Freestanding C11 SDK (`libdyad.a`, `crt0.S`), ELF32 loader, delegated app signing (`tools/app_sign.py`), and sample applications.
+- Structured repository layout with `docs/`, `docs/reference/`, `docs/guides/`, `VERSION`, `SECURITY.md`, `.editorconfig`, `.gitattributes`, issue/PR templates, and multi-job CI workflow.
+
+### Fixed
+- `gdma.c`: tracked per-channel active peripheral bindings so `periph_rx_mask`/`periph_tx_mask` clear properly on stop/completion; added waiter reference counting so canceled queued async requests reclaim their slot without racing concurrent waiters.
+- `cpu.c`: guarded `smp_park_ap()` with a monotonic generation counter to prevent permanent AP parking on delayed IPI delivery after timeout.
+- `adc.c`: cleared `RTC_CNTL_TOUCH_START_FSM_EN` when driving software-forced touch measurements (`TOUCH_START_FORCE`).
+- `simd_lib.c` & `dsp.c`: routed PIE/FPU enable calls through `sched_lazy_coproc_trap()` to preserve lazy coprocessor ownership tracking.
+- `comm.c`: released `comm_lock` and interrupts while polling I2C hardware transfer completion, guarded per bus via `i2c_busy[2]`.
+- `can.c`: handled `DYAD_TWAI_CFG` with `bitrate=0` to enter reset mode, disable interrupts, and release the `DYAD_PM_TWAI` runtime clock reference.
+- `uart.c`: synchronized `uart0_isr()` and `uart0_read_byte()` with `uart_rx_lock` to eliminate empty RX FIFO reads and byte reordering during binary `dyadctl` transfers.
+- `sdk/examples/checkpoint_probe.c`: updated to pass a 512-byte checkpoint header buffer and exercise local save/restore end-to-end.
+- `tools/dyadctl.py` & `tools/dashboard/app.js`: accepted PM ABI versions 1 and 2 and rendered all 24 peripheral PM entries dynamically.
+- `pwm.c`, `pulse.c`, `lcd_cam.c`: pinned top-half ISRs (`ledc_isr`, `pcnt_isr`, `lcd_cam_isr`) to `.iram1.text`.
+- `regs.h`, `stage0/main.c`, `hwcap.c`, `usb_host.c`, `otg.c`, `uio.c`, `radio.c`, `aes.c`, `sha.c`: aligned register definitions, XIP window (`0xc0000`), IRQ source numbers, DMA cache synchronization, and reference-counted teardown paths with ESP32-S3 TRM specifications.
+- `mm_adv.c`, `buf_owner.c`, `sync.c`, `ipc.c`, `proc.c`, `checkpoint.c`, `syscall.c`, `sched.c`, `hw_session.c`, `res_broker.c`, `accel.c`, `rgroup.c`, `power.c`: resolved lock ordering, overflow guards, atomic refcount handling, and strict warning-clean compilation under `-Wall -Wextra -Wshadow -Wundef`.
+
+### Documentation
+- Reorganized documentation into `docs/` (core), `docs/reference/` (specifications), and `docs/guides/` (workflows).
+- Adopted `xx.x.xxx` versioning (`0.9.0` -> `0.9.001` for subsequent patch fixes).

@@ -1,0 +1,181 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Hygiene & Version Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify VERSION matches DYAD_VERSION
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          ver = pathlib.Path("VERSION").read_text().strip()
+          assert re.fullmatch(r"\d+\.\d+\.\d{1,3}", ver), f"invalid xx.x.xxx version: {ver}"
+          cfg = pathlib.Path("kernel/include/dyad/config.h").read_text()
+          m = re.search(r'#define\s+DYAD_VERSION\s+"([^"]+)"', cfg)
+          assert m and m.group(1) == ver, f"VERSION ({ver}) != DYAD_VERSION ({m.group(1) if m else None})"
+          print(f"version check OK: {ver}")
+          PY
+      - name: Check Python syntax
+        run: python3 -m py_compile tools/*.py tests/*.py
+      - name: Check naming and leak hygiene
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          skip_dirs = {".git", "build", "workspace", "__pycache__", "tinyusb", "littlefs"}
+          bad_patterns = {
+              "test_v21": r"\btest_v21\b",
+              "inter-node": r"\binter[-_]node\b",
+              "cgroup": r"\bcgroup\b",
+              "epoll": r"\bepoll\b",
+              "io_uring": r"\bio_uring\b",
+              "systemd": r"\bsystemd\b",
+              "netlink": r"\bnetlink\b",
+              "kthread": r"\bkthread\b",
+              "GFP_": r"\bGFP_",
+              "KERN_": r"\bKERN_",
+              "schedutil": r"\bschedutil\b",
+              "dmesg": r"\bdmesg\b",
+              "mmcblk0": r"\bmmcblk0\b",
+              "esp_idf": r"\besp[-_]idf\b",
+              "freertos": r"\bfreertos\b",
+              "audit_report": r"audit_report",
+              "draft_ref": r"yaz[ıi]",
+          }
+          compiled = {k: re.compile(v, re.IGNORECASE) for k, v in bad_patterns.items()}
+          hits = []
+          for p in pathlib.Path(".").rglob("*"):
+              if not p.is_file() or p.name == "SHA256SUMS" or p.name == "ci.yml":
+                  continue
+              if any(part in skip_dirs for part in p.parts):
+                  continue
+              try:
+                  txt = p.read_text(encoding="utf-8")
+              except Exception:
+                  continue
+              for name, rx in compiled.items():
+                  for m in rx.finditer(txt):
+                      hits.append(f"{p}: matched {name}")
+                      break
+          if hits:
+              print("\n".join(hits))
+              sys.exit(1)
+          print("hygiene check OK")
+          PY
+
+  host-tests:
+    name: Host Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install host Python dependencies
+        run: python3 -m pip install -r requirements.txt
+      - name: Run core unit test suites
+        run: ./dyad test
+      - name: Compile and run standalone module tests
+        run: |
+          set -euo pipefail
+          CC="${CC:-gcc}"
+          COMMON=(-std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -Iinclude -Ikernel/include)
+          for t in test_hw_obj test_core_subsystems test_hw_periph test_hw_media test_ext4 test_hw_coreext test_hw_abi9; do
+            src="tests/${t}.c"
+            if [ -f "$src" ]; then
+              echo "=== Building & running ${t} ==="
+              extra=""
+              case "$t" in
+                test_hw_obj)          extra="kernel/core/hw_obj.c" ;;
+                test_core_subsystems) extra="kernel/core/rt_sync.c kernel/core/hw_bus.c kernel/core/hw_sec.c kernel/core/hw_ctl.c" ;;
+                test_hw_periph)       extra="kernel/core/hw_periph.c" ;;
+                test_hw_media)        extra="kernel/core/hw_media.c" ;;
+                test_ext4)            extra="kernel/core/hw_pwr.c kernel/core/hw_crypto.c kernel/core/hw_ioext.c kernel/core/hw_busext.c" ;;
+                test_hw_coreext)      extra="kernel/core/hw_coreext.c" ;;
+                test_hw_abi9)         extra="kernel/core/hw_abi9.c" ;;
+              esac
+              $CC "${COMMON[@]}" "$src" $extra -o "tests/${t}"
+              "./tests/${t}"
+            fi
+          done
+
+  xtensa-build:
+    name: Xtensa ESP32-S3 Build & QEMU Smoke
+    runs-on: ubuntu-latest
+    needs: [hygiene, host-tests]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install QEMU dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgcrypt20 libglib2.0-0 libpixman-1-0 libsdl2-2.0-0 libslirp0
+      - name: Install Python build dependencies
+        run: python3 -m pip install -r requirements.txt
+      - name: Cache Xtensa toolchain and QEMU
+        uses: actions/cache@v4
+        with:
+          path: workspace/deps/toolchains
+          key: dyad-toolchains-${{ hashFiles('tools/toolchain.json') }}
+      - name: Install pinned Xtensa GCC and QEMU
+        run: python3 tools/setup_workspace.py --with-qemu --skip-python
+      - name: Build flash image (stage0 + kernel + SDK + rootfs)
+        run: |
+          source ./setup_workspace.sh
+          make -j"$(nproc)" image
+          xtensa-esp32s3-elf-size build/stage0.elf build/dyad-kernel.elf
+      - name: Strict warning check on kernel sources
+        run: |
+          source ./setup_workspace.sh
+          set -euo pipefail
+          INC=(-Ikernel/include -Iinclude -Ikernel/arch/xtensa -Ikernel/fs/littlefs -Ibuild -Ikernel/drivers/usb/tinyusb/src -Ikernel/drivers/usb)
+          DEFS=(-DLFS_THREADSAFE -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DDYAD_TINYUSB)
+          FLAGS=(-std=gnu11 -Os -ffreestanding -nostdlib -mlongcalls -mtext-section-literals -mno-target-align -fno-builtin -fno-stack-protector -fsyntax-only -Wall -Wextra -Wshadow -Wno-unused-parameter -Werror)
+          find kernel stage0 -name '*.c' \
+            -not -path '*/tinyusb/*' \
+            -not -path '*/littlefs/*' \
+            -not -path '*/host/*' \
+            -not -path 'kernel/drivers/usb/otg.c' \
+            | sort | while read -r f; do
+              xtensa-esp32s3-elf-gcc "${FLAGS[@]}" -Wundef "${DEFS[@]}" "${INC[@]}" "$f"
+            done
+          # Check otg.c without -Wundef because vendored tusb_common.h evaluates CFG_TUSB_DEBUG directly
+          xtensa-esp32s3-elf-gcc "${FLAGS[@]}" "${DEFS[@]}" "${INC[@]}" kernel/drivers/usb/otg.c
+          echo "strict syntax check OK"
+      - name: Run QEMU dual-core boot smoke test
+        run: |
+          source ./setup_workspace.sh
+          cp build/flash.bin build/qemu-ci-flash.bin
+          python3 tests/qemu_smoke.py build/qemu-ci-flash.bin \
+            --qemu qemu-system-xtensa \
+            --expect-gdma \
+            --expect-world1-unavailable
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dyad-esp32-flash-${{ github.ref_name }}
+          path: |
+            build/flash.bin
+            build/stage0.elf
+            build/dyad-kernel.elf
+            build/apps/*.elf
+          retention-days: 14

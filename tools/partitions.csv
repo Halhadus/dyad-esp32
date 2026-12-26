@@ -1,0 +1,4 @@
+# dyad 4 MiB flash partition layout (ESP32-S3-Zero / S3FH4R2)
+# Name,      Type, SubType, Offset,   Size,     Flags
+kernel,      app,  factory, 0x010000, 0x0c0000,
+rootfs,      data, littlefs,0x0d0000, 0x330000,
