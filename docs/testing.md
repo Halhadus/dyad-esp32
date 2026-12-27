@@ -77,7 +77,8 @@ python3 tests/qemu_shell_test.py build/flash.bin --qemu qemu-system-xtensa
 - Boot and software reboot with Secure Boot V2 and flash encryption enabled. Both cores and 2 MiB Quad PSRAM came online.
 - GDMA boot copies passed for SRAM and Quad PSRAM, including PSRAM-to-PSRAM. UART1/2 loopback and TWAI self-reception passed.
 - The signed `0.9.001` kernel was updated in place on encrypted flash and booted successfully. Repeated `bench hw` runs passed all four GPTimers.
-- The board logs showed timeouts during ELF hashing and World 1 entry-register readback failure. QEMU regression tests check ELF arena reuse and DMA counters in `0.9.002`.
+- Board tests on `0.9.002` confirmed ELF arena reuse before `wait`, stable ELF-launch DMA counters, and passing core and hardware benchmarks. The hardware SHA benchmark still recorded DMA timeouts.
+- World 1 entry-register readback still differs from the written address on the board.
 
 ### Known QEMU Notes
 

@@ -249,15 +249,27 @@ def main():
                 time.sleep(0.05)
             else:
                 raise TimeoutError("SMP benchmark did not exit")
+            heap_line = r"internal: total=\d+ free=\d+ largest=\d+"
+            heap_before = re.search(heap_line, wire.send_cmd("cat /proc/heap", ["internal:"]))
+            assert heap_before is not None
+            wire.send_cmd("exec /bin/uio_led.elf", ["uio_led done", "exited status=0"])
+            heap_after = re.search(heap_line, wire.send_cmd("cat /proc/heap", ["internal:"]))
+            assert heap_after is not None and heap_before.group() == heap_after.group()
+            print("[PASS] UIO claim and release without IRQ leaves the internal heap unchanged")
             wire.send_cmd("bench core", ["PASS bench_done", "exited status=0"], timeout=12.0)
             test_process_exit(wire, fixture)
-            hardware_expected = ["PASS gptimers mask=15"]
+            dma_errors = r"timeouts=\d+ errors=\d+"
+            errors_before = re.search(dma_errors, wire.send_cmd("dma", ["timeouts="]))
+            assert errors_before is not None
+            hardware_expected = ["PASS sha_all mask=127", "PASS gptimers mask=15"]
             if args.hardware_bench:
                 hardware_expected += ["PASS bench_hw_done", "exited status=0"]
             for _ in range(3):
                 wire.send_cmd("bench hw", hardware_expected, timeout=12.0)
 
-            print("[PASS] all four GPTimers in three consecutive hardware benchmark runs")
+            errors_after = re.search(dma_errors, wire.send_cmd("dma", ["timeouts="]))
+            assert errors_after is not None and errors_before.group() == errors_after.group()
+            print("[PASS] SHA and all four GPTimers in three consecutive hardware benchmark runs")
 
             # Verify binary dyadctl framing still coexists on the exact same serial port
             assert dyadctl.xfer(wire, dyadctl.HC_PING)[2] == b"PONG"

@@ -75,16 +75,17 @@ static int uio_index_of(const struct uio_entry *e)
 
 static struct uio_rt *uio_ensure_rt(void)
 {
-    if (g_uio_rt) return g_uio_rt;
+    struct uio_rt *ret = __atomic_load_n(&g_uio_rt, __ATOMIC_ACQUIRE);
+    if (ret) return ret;
     struct uio_rt *arr = kzalloc(sizeof(*arr) * ARRAY_SIZE(uio_table), MEM_INTERNAL);
     if (!arr) return NULL;
     for (size_t i = 0; i < ARRAY_SIZE(uio_table); i++)
         wq_init(&arr[i].wq);
     uint32_t irq = spin_lock_irqsave(&uio_lock);
-    if (!g_uio_rt) g_uio_rt = arr;
-    else kfree(arr);
-    struct uio_rt *ret = g_uio_rt;
+    if (!g_uio_rt) __atomic_store_n(&g_uio_rt, arr, __ATOMIC_RELEASE);
+    ret = g_uio_rt;
     spin_unlock_irqrestore(&uio_lock, irq);
+    if (ret != arr) kfree(arr);
     return ret;
 }
 
@@ -92,7 +93,7 @@ static struct uio_rt *uio_ensure_rt(void)
 static void __attribute__((section(".iram1.text"))) uio_isr(void *arg)
 {
     const struct uio_entry *e = (const struct uio_entry *)arg;
-    struct uio_rt *arr = g_uio_rt;
+    struct uio_rt *arr = __atomic_load_n(&g_uio_rt, __ATOMIC_ACQUIRE);
     if (!e || !arr) return;
     int idx = (int)(e - uio_table);
     if (idx < 0 || (size_t)idx >= ARRAY_SIZE(uio_table)) return;
@@ -134,11 +135,21 @@ static bool uio_has_irq(const struct uio_entry *e)
     return e && (e->irq_src != 0xffu) && (e->irq_src > 0u || (e->flags & UIO_F_RADIO));
 }
 
+/* Called with uio_lock held, after confirming the owner. */
+static void uio_register_irq(struct uio_rt *rt, const struct uio_entry *e, int idx)
+{
+    if (!rt->udrv.registered) {
+        struct proc *p = proc_current();
+        (void)udrv_register(&rt->udrv, (uint16_t)idx, e->irq_src, p ? p->pid : 0);
+    }
+}
+
 static XIP_TEXT void uio_release_hw(struct uio_entry *e)
 {
     int idx = uio_index_of(e);
     if (idx >= 0 && g_uio_rt) {
         struct uio_rt *rt = &g_uio_rt[idx];
+        if (rt->udrv.registered) (void)udrv_unregister(&rt->udrv);
         if (uio_has_irq(e) && rt->irq_attached)
             irq_set_source_mask(0, e->irq_src, false);
         rt->irq_enabled = 0u;
@@ -155,12 +166,14 @@ static XIP_TEXT int uio_wait_file(struct vfs_file *f, uint32_t timeout_ms)
     struct uio_entry *e = (struct uio_entry *)f->device->priv;
     int idx = uio_index_of(e);
     if (idx < 0) return -ENODEV;
+    if (!uio_has_irq(e)) return -EOPNOTSUPP;
     struct uio_rt *arr = uio_ensure_rt();
     if (!arr) return -ENOMEM;
     struct uio_rt *rt = &arr[idx];
 
     uint32_t irq = spin_lock_irqsave(&uio_lock);
     if (e->owner != f) { spin_unlock_irqrestore(&uio_lock, irq); return -EPERM; }
+    uio_register_irq(rt, e, idx);
     uint32_t cur = rt->irq_count;
     if (cur != rt->irq_seen) {
         uint32_t delta = cur - rt->irq_seen;
@@ -204,32 +217,27 @@ static XIP_TEXT int uio_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
     switch (cmd) {
     case DYAD_UIO_CLAIM: {
         if (!arg) return -EINVAL;
-        bool newly_claimed = false;
         uint32_t irq = spin_lock_irqsave(&uio_lock);
-        if (!e->owner) { e->owner = f; newly_claimed = true; }
-        else if (e->owner != f) { spin_unlock_irqrestore(&uio_lock, irq); return -EBUSY; }
-        spin_unlock_irqrestore(&uio_lock, irq);
-        if (newly_claimed) {
-            int idx = uio_index_of(e);
-            if (g_uio_rt && idx >= 0)
-                g_uio_rt[idx].irq_seen = g_uio_rt[idx].irq_count;
+        if (e->owner && e->owner != f) {
+            spin_unlock_irqrestore(&uio_lock, irq);
+            return -EBUSY;
+        }
+        if (!e->owner) {
             if (e->flags & UIO_F_PM) {
                 int pr = pm_runtime_get(e->pm_unit);
                 if (pr < 0) {
-                    uint32_t irq2 = spin_lock_irqsave(&uio_lock);
-                    e->owner = NULL;
-                    spin_unlock_irqrestore(&uio_lock, irq2);
+                    spin_unlock_irqrestore(&uio_lock, irq);
                     return pr;
                 }
             }
             if (e->flags & UIO_F_UART0) uart0_uio_claim(true);
             if (e->flags & UIO_F_USB_SJTAG) usb_cdc_uio_claim(true);
-            struct uio_rt *rt_c = uio_ensure_rt();
-            if (rt_c && idx >= 0) {
-                struct proc *cp = proc_current();
-                (void)udrv_register(&rt_c[idx].udrv, (uint16_t)idx, e->irq_src, cp ? cp->pid : 0);
-            }
+            int idx = uio_index_of(e);
+            if (g_uio_rt && idx >= 0)
+                g_uio_rt[idx].irq_seen = g_uio_rt[idx].irq_count;
+            e->owner = f;
         }
+        spin_unlock_irqrestore(&uio_lock, irq);
         struct dyad_uio_info *info = arg;
         memset(info, 0, sizeof(*info));
         info->base = e->base;
@@ -242,12 +250,9 @@ static XIP_TEXT int uio_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
     case DYAD_UIO_RELEASE: {
         uint32_t irq = spin_lock_irqsave(&uio_lock);
         if (e->owner != f) { spin_unlock_irqrestore(&uio_lock, irq); return -EPERM; }
+        uio_release_hw(e);
         e->owner = NULL;
         spin_unlock_irqrestore(&uio_lock, irq);
-        int idx = uio_index_of(e);
-        if (idx >= 0 && g_uio_rt && g_uio_rt[idx].udrv.registered)
-            (void)udrv_unregister(&g_uio_rt[idx].udrv);
-        uio_release_hw(e);
         return 0;
     }
     case DYAD_UIO_IRQ_ENABLE: {
@@ -261,20 +266,15 @@ static XIP_TEXT int uio_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
         struct uio_rt *rt = &arr[idx];
         uint32_t irq = spin_lock_irqsave(&uio_lock);
         if (e->owner != f) { spin_unlock_irqrestore(&uio_lock, irq); return -EPERM; }
-        bool attach_now = ((en & 1u) != 0u) && !rt->irq_attached;
-        if (attach_now) rt->irq_attached = 1u; /* reserve under lock */
-        spin_unlock_irqrestore(&uio_lock, irq);
-        if (attach_now) {
+        if ((en & 1u) && !rt->irq_attached) {
             int ar = irq_attach_ex(0, e->irq_src, CPU_INT_PERIPH_HI, e->name, uio_isr, NULL, e);
             if (ar < 0) {
-                irq = spin_lock_irqsave(&uio_lock);
-                rt->irq_attached = 0u;
                 spin_unlock_irqrestore(&uio_lock, irq);
                 return ar;
             }
+            rt->irq_attached = 1u;
         }
-        irq = spin_lock_irqsave(&uio_lock);
-        if (e->owner != f) { spin_unlock_irqrestore(&uio_lock, irq); return -EPERM; }
+        if (en & 1u) uio_register_irq(rt, e, idx);
         rt->irq_enabled = (en & 1u) ? 1u : 0u;
         irq_set_source_mask(0, e->irq_src, (en & 1u) != 0u);
         spin_unlock_irqrestore(&uio_lock, irq);
@@ -355,16 +355,12 @@ static XIP_TEXT int uio_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
 static XIP_TEXT int uio_close(void *priv, struct vfs_file *f)
 {
     struct uio_entry *e = priv;
-    bool rel = false;
     uint32_t irq = spin_lock_irqsave(&uio_lock);
-    if (e->owner == f) { e->owner = NULL; rel = true; }
-    spin_unlock_irqrestore(&uio_lock, irq);
-    if (rel) {
-        int idx = uio_index_of(e);
-        if (idx >= 0 && g_uio_rt && g_uio_rt[idx].udrv.registered)
-            (void)udrv_unregister(&g_uio_rt[idx].udrv);
+    if (e->owner == f) {
         uio_release_hw(e);
+        e->owner = NULL;
     }
+    spin_unlock_irqrestore(&uio_lock, irq);
     return 0;
 }
 

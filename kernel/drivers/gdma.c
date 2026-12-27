@@ -770,12 +770,18 @@ static int gdma_mem2mem_xfer(int ch, void *dst, const void *src, size_t len, boo
         if (rc < 0) {
             gdma_reset_rx(ch);
             gdma_reset_tx(ch);
+        }
+        /* RX MEM_TRANS_EN routes TX back to RX, even for a TX-only client. */
+        REG_WRITE(GDMA_IN_PERI_SEL(ch), 0x3fu);
+        REG_WRITE(GDMA_OUT_PERI_SEL(ch), 0x3fu);
+        REG_CLR_BIT(GDMA_IN_CONF0(ch), BIT(4));
+        REG_WRITE(GDMA_IN_INT_CLR(ch), 0xffffffffu);
+        REG_WRITE(GDMA_OUT_INT_CLR(ch), 0xffffffffu);
+        memw();
+        if (rc < 0) {
             if (rc == -ETIMEDOUT) gdma_timeouts++;
             return rc;
         }
-        memw();
-        REG_WRITE(GDMA_IN_INT_CLR(ch), 0xffffffffu);
-        REG_WRITE(GDMA_OUT_INT_CLR(ch), 0xffffffffu);
         if (ext_involved && is_ext_psram(dp, batch)) dcache_sync_range(dp, batch, false);
         f = spin_lock_irqsave(&gdma_lock);
         gdma_sram_bytes += (uint32_t)batch;

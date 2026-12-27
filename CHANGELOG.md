@@ -3,6 +3,11 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [0.9.003] - 2026-12-27
+
+- Disconnect the GDMA memory-copy loop after each batch so TX-only peripherals can reuse the channel.
+- Allocate UIO interrupt state on demand when using IRQs.
+
 ## [0.9.002] - 2026-12-27
 
 - Release ELF arenas after process teardown while retaining exit status for `wait`.

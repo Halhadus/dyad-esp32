@@ -8,12 +8,15 @@ static uint32_t registers[0xd0000 / sizeof(uint32_t)];
 static unsigned pm_refs[32];
 static unsigned capture_reads, prescale_resets;
 static bool capture_stuck;
+static bool copy_done;
 
 static uint32_t *reg(uint32_t addr)
 {
     assert(addr >= 0x60000000 && addr < 0x600d0000 && !(addr & 3));
     return &registers[(addr - 0x60000000) / 4];
 }
+
+static void finish_copy(void);
 
 static uint32_t read_reg(uint32_t addr)
 {
@@ -36,6 +39,11 @@ static void write_reg(uint32_t addr, uint32_t value)
         value &= ~BIT(12);
     } else if (addr == TIMG_INT_CLR_REG(1)) {
         *reg(TIMG_INT_RAW_REG(1)) &= ~value;
+    } else if (addr == GDMA_IN_LINK(0) && (value & BIT(22)) && copy_done) {
+        assert(*reg(GDMA_IN_CONF0(0)) & BIT(4));
+        finish_copy();
+    } else if (addr == GDMA_IN_INT_CLR(0)) {
+        *reg(GDMA_IN_INT_RAW(0)) &= ~value;
     } else if (addr == GDMA_OUT_INT_CLR(0)) {
         *reg(GDMA_OUT_INT_RAW(0)) &= ~value;
     }
@@ -52,6 +60,12 @@ static void write_reg(uint32_t addr, uint32_t value)
 #define REG_CLR_BIT(addr, bits) write_reg(addr, read_reg(addr) & ~(bits))
 #include "../kernel/drivers/gptimer.c"
 #include "../kernel/drivers/gdma.c"
+
+static void finish_copy(void)
+{
+    in_descs[0][0].ctrl &= ~GDMA_DESC_OWNER;
+    *reg(GDMA_IN_INT_RAW(0)) |= BIT(1);
+}
 
 uint32_t arch_irq_save(void) { return 0; }
 void arch_irq_restore(uint32_t state) { (void)state; }
@@ -100,6 +114,24 @@ static void test_timer(void)
     puts("[PASS] GPTimer repeated configuration, synchronized capture, and alarm handling");
 }
 
+static void test_dma_copy_teardown(void)
+{
+    uint32_t src[4] = {0}, dst[4] = {0};
+    copy_done = true;
+    assert(gdma_mem2mem_xfer(0, dst, src, sizeof(src), false, 9) == 0);
+    assert(!(read_reg(GDMA_IN_CONF0(0)) & BIT(4)));
+    assert(read_reg(GDMA_IN_PERI_SEL(0)) == 0x3f);
+    assert(read_reg(GDMA_OUT_PERI_SEL(0)) == 0x3f);
+
+    copy_done = false;
+    assert(gdma_mem2mem_xfer(0, dst, src, sizeof(src), false, 9) == -ETIMEDOUT);
+    assert(!(read_reg(GDMA_IN_CONF0(0)) & BIT(4)));
+    assert(read_reg(GDMA_IN_PERI_SEL(0)) == 0x3f);
+    assert(read_reg(GDMA_OUT_PERI_SEL(0)) == 0x3f);
+    gdma_timeouts = 0;
+    puts("[PASS] GDMA copies disconnect the RX/TX loop on success and timeout");
+}
+
 static void test_dma(void)
 {
     ch_rx_peri[0] = -1;
@@ -122,6 +154,7 @@ static void test_dma(void)
 int main(void)
 {
     test_timer();
+    test_dma_copy_teardown();
     test_dma();
     return 0;
 }
