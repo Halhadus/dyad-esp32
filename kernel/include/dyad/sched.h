@@ -33,6 +33,18 @@ struct proc;
 
 #define STACK_CANARY 0xdeadc0deu
 
+struct coproc_ctx {
+    uint8_t pie[192] __aligned(16);
+    uint32_t fpu[18];
+};
+
+uint32_t arch_cpenable_get(void);
+void arch_cpenable_set(uint32_t mask);
+void arch_cp0_save(void *buf);
+void arch_cp0_restore(const void *buf);
+void arch_cp3_save(void *buf);
+void arch_cp3_restore(const void *buf);
+
 struct thread {
     int tid;
     char name[24];

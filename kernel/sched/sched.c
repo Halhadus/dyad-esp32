@@ -10,17 +10,6 @@
 extern void arch_trampoline(void);
 static void sp_guard_update(int c, struct thread *next);
 extern void smp_send_ipi(int target_core);
-extern uint32_t arch_cpenable_get(void);
-extern void arch_cpenable_set(uint32_t v);
-extern void arch_cp0_save(void *buf);
-extern void arch_cp0_restore(const void *buf);
-extern void arch_cp3_save(void *buf);
-extern void arch_cp3_restore(const void *buf);
-
-struct coproc_ctx {
-    uint8_t pie[192] __aligned(16);
-    uint32_t fpu[18];
-};
 
 static struct thread threads[CONFIG_MAX_THREADS];
 static struct thread *cur_thread[CONFIG_MAX_CORES];
@@ -190,7 +179,17 @@ struct thread *thread_create_user(struct proc *p, const char *name, void (*entry
         if (p->main_tid == 0) p->main_tid = t->tid;
         list_add_tail(&t->proc_node, &p->threads);
     }
+#ifndef HOST_TEST
+    bool wake_cpu1 = (t->cpumask & 3u) == BIT(1) && cpu_id() == 0;
+    if (wake_cpu1) need_resched[1] = true;
+#endif
     spin_unlock_irqrestore(&sched_lock, f);
+#ifndef HOST_TEST
+    if (wake_cpu1) {
+        power_auto_unpark_if_needed();
+        smp_send_ipi(1);
+    }
+#endif
     return t;
 }
 
@@ -997,8 +996,8 @@ bool sched_core_can_park(int core)
             spin_unlock_irqrestore(&sched_lock, f);
             return false;
         }
-        if ((t->state == TH_READY || t->state == TH_RUNNING) &&
-            t->core == (uint8_t)core && sched_tier(t, now) >= 3) {
+        if (t->core == (uint8_t)core &&
+            (t->state == TH_RUNNING || (t->state == TH_READY && sched_tier(t, now) >= 3))) {
             spin_unlock_irqrestore(&sched_lock, f);
             return false;
         }

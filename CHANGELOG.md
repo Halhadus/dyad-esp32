@@ -3,6 +3,12 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [0.9.004] - 2026-12-27
+
+- Wake parked CPU1 promptly when a user thread is pinned to it, and report parking time separately from IRQ work.
+- Preserve coprocessor state during DSP self-test without retaining a heap allocation in the calling thread.
+- Report all World 1 initialization readback mismatches before leaving protection unavailable.
+
 ## [0.9.003] - 2026-12-27
 
 - Disconnect the GDMA memory-copy loop after each batch so TX-only peripherals can reuse the channel.

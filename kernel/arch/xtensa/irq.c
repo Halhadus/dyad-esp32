@@ -659,6 +659,16 @@ void irq_set_storm_limit(uint32_t max_per_10ms)
     storm_limit_per_10ms = max_per_10ms ? max_per_10ms : 5000u;
 }
 
+static uint64_t cpu1_park_us;
+
+void irq_account_cpu1_park(ktime_t elapsed)
+{
+    if (elapsed <= 0) return;
+    uint32_t f = spin_lock_irqsave(&irq_lock);
+    cpu1_park_us += (uint64_t)elapsed;
+    spin_unlock_irqrestore(&irq_lock, f);
+}
+
 void irq_dispatch(int cpu_int)
 {
     if (cpu_int < 0 || cpu_int >= 32) return;
@@ -673,7 +683,9 @@ void irq_dispatch(int cpu_int)
     } pending[8];
     int np = 0;
 
+    bool park_ipi = c == 1 && cpu_int == CPU_INT_SW_IPI;
     uint32_t f = spin_lock_irqsave(&irq_lock);
+    uint64_t park_before = park_ipi ? cpu1_park_us : 0;
     for (int8_t cur = line_head[c][cpu_int]; cur >= 0; cur = actions[cur].next) {
         struct irq_action *s = &actions[cur];
         if (!s->attached || s->storm_masked) continue;
@@ -716,16 +728,18 @@ void irq_dispatch(int cpu_int)
         }
     }
     ktime_t dt = ktime_get_us() - t0;
-    if (dt < 0) dt = 0;
     f = spin_lock_irqsave(&irq_lock);
+    uint64_t parked = park_ipi ? cpu1_park_us - park_before : 0;
+    uint64_t active = dt > 0 && (uint64_t)dt > parked ? (uint64_t)dt - parked : 0;
+    uint32_t active_max = (uint32_t)MIN(active, UINT32_MAX);
     for (int i = 0; i < np; i++) {
         struct irq_action *s = &actions[pending[i].idx];
         if (!s->attached || s->source != pending[i].src) continue;
-        s->total_us += (uint64_t)dt;
-        if ((uint32_t)dt > s->max_lat_us) s->max_lat_us = (uint32_t)dt;
+        s->total_us += active;
+        if (active_max > s->max_lat_us) s->max_lat_us = active_max;
     }
     spin_unlock_irqrestore(&irq_lock, f);
-    trace_record_event(TRACE_IRQ_EXIT, 4, (uint32_t)cpu_int, (uint32_t)dt);
+    trace_record_event(TRACE_IRQ_EXIT, 4, (uint32_t)cpu_int, active_max);
 }
 
 void irq_set_source_mask(int core, int source, bool unmask)
@@ -759,10 +773,13 @@ uint32_t irq_total_count(void) { return total_irqs; }
 XIP_TEXT int irq_format_stats(char *buf, size_t n)
 {
     if (!buf || !n) return -EINVAL;
-    int w = snprintf(buf, n, "total=%u storm_limit=%u/10ms kworkers=0x%x wq_pend=%u wq_ovf=%u\n",
+    uint32_t f = spin_lock_irqsave(&irq_lock);
+    uint64_t parked = cpu1_park_us;
+    spin_unlock_irqrestore(&irq_lock, f);
+    int w = snprintf(buf, n, "total=%u storm_limit=%u/10ms kworkers=0x%x wq_pend=%u wq_ovf=%u cpu1_park_us=%llu\n",
                      (unsigned)total_irqs, (unsigned)storm_limit_per_10ms,
                      (unsigned)g_kworker_mask, (unsigned)work_pending_count(),
-                     (unsigned)wq_overflows);
+                     (unsigned)wq_overflows, (unsigned long long)parked);
     if (w < 0) return w;
     for (int c = 0; c < CONFIG_MAX_CORES; c++) {
         for (int i = 0; i < 32 && (size_t)w < n - 1; i++) {
@@ -770,9 +787,9 @@ XIP_TEXT int irq_format_stats(char *buf, size_t n)
                 struct irq_action *s = &actions[cur];
                 if (!s->attached) continue;
                 int m = snprintf(buf + w, n - (size_t)w,
-                    "c%d int=%2d src=%2d %-12s cnt=%u max_us=%u tot_us=%u%s%s\n",
+                    "c%d int=%2d src=%2d %-12s cnt=%u max_us=%u tot_us=%llu%s%s\n",
                     c, i, s->source, s->name ? s->name : "irq",
-                    (unsigned)s->count, (unsigned)s->max_lat_us, (unsigned)s->total_us,
+                    (unsigned)s->count, (unsigned)s->max_lat_us, (unsigned long long)s->total_us,
                     s->thread_fn ? " [TH]" : "", s->storm_masked ? " [MASKED]" : "");
                 if (m > 0) w += (size_t)m >= n - (size_t)w ? (int)(n - (size_t)w) - 1 : m;
             }

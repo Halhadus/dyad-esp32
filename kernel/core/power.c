@@ -453,6 +453,7 @@ void power_set_max_sleep_latency_us(uint32_t us) { g_max_sleep_lat_us = us; }
 void power_set_auto_park(bool enable) { g_auto_park_en = enable; if (!enable && g_auto_parked) { smp_unpark_ap(); g_auto_parked = false; } }
 void power_auto_unpark_if_needed(void)
 {
+    if (cpu_id() != 0) return;
     if (g_auto_parked && __sync_bool_compare_and_swap(&g_auto_parked, true, false)) {
         smp_unpark_ap();
         g_idle_park_streak = 0;
@@ -601,7 +602,11 @@ void power_ap_park_service(void)
             gdma_active_count() == 0u && work_pending_core(1) == 0u &&
             work_running_count() == 0u && sched_core_can_park(1)) {
             if (++g_idle_park_streak >= 8u) {
-                if (smp_park_ap() == 0) g_auto_parked = true;
+                if (smp_park_ap() == 0) {
+                    g_auto_parked = true;
+                    if (work_pending_core(1) || !sched_core_can_park(1))
+                        power_auto_unpark_if_needed();
+                }
                 g_idle_park_streak = 0;
             }
         } else {

@@ -146,15 +146,23 @@ int arch_world_init(void)
         (uintptr_t)_protected_gate, 0x50001fc0u, 6, BIT(1),
     };
     STATIC_ASSERT(ARRAY_SIZE(regs) == ARRAY_SIZE(values), "World 1 register settings");
+    STATIC_ASSERT(ARRAY_SIZE(regs) <= 32, "World 1 mismatch mask");
     for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) REG_WRITE(regs[i], values[i]);
     memw();
+    uint32_t actual[ARRAY_SIZE(regs)];
+    uint32_t mismatch = 0;
     for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) {
-        uint32_t actual = REG_READ(regs[i]);
-        if (actual == values[i]) continue;
-        for (unsigned j = 0; j < ARRAY_SIZE(regs); j++) REG_WRITE(regs[j], before[j]);
+        actual[i] = REG_READ(regs[i]);
+        if (actual[i] != values[i]) mismatch |= BIT(i);
+    }
+    if (mismatch) {
+        for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) REG_WRITE(regs[i], before[i]);
         memw();
-        klog_warn("pms", "World 1 register 0x%x read 0x%x, expected 0x%x",
-                  (unsigned)regs[i], (unsigned)actual, (unsigned)values[i]);
+        for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) {
+            if (!(mismatch & BIT(i))) continue;
+            klog_warn("pms", "World 1 register 0x%x read 0x%x, expected 0x%x",
+                      (unsigned)regs[i], (unsigned)actual[i], (unsigned)values[i]);
+        }
         return -ENODEV;
     }
     irq_attach(0, 85, PMS_IRQ, world_violation_irq, NULL);

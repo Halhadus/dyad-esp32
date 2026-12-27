@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/time.h>
 #include <dyad/sync.h>
 #include <dyad/irq.h>
 #include <dyad/sched.h>
@@ -130,6 +131,7 @@ static IRAM_ATTR void ipi_clear(void *arg)
         if (ap_park_req) {
             uint32_t f = arch_irq_save();
             if (ap_park_req && ap_park_gen == pgen) {
+                ktime_t start = ktime_get_us();
                 ap_parked = true;
                 memw();
                 ap_park_ack = pgen;
@@ -144,6 +146,7 @@ static IRAM_ATTR void ipi_clear(void *arg)
                 }
                 ap_parked = false;
                 __asm__ volatile("memw; isync" ::: "memory");
+                irq_account_cpu1_park(ktime_get_us() - start);
             }
             arch_irq_restore(f);
         }
@@ -214,7 +217,8 @@ void smp_init_local(void)
     arch_coproc_enable();
     uintptr_t reg = cpu ? SYSTEM_CPU_INTR_FROM_CPU_1_REG : SYSTEM_CPU_INTR_FROM_CPU_0_REG;
     REG_WRITE(reg, 0);
-    irq_attach(cpu, cpu ? ETS_FROM_CPU_1_SOURCE : ETS_FROM_CPU_0_SOURCE, CPU_INT_SW_IPI, ipi_clear, (void *)reg);
+    irq_attach_ex(cpu, cpu ? ETS_FROM_CPU_1_SOURCE : ETS_FROM_CPU_0_SOURCE,
+                  CPU_INT_SW_IPI, "smp_ipi", ipi_clear, NULL, (void *)reg);
 }
 
 IRAM_ATTR unsigned smp_online_count(void) { return ap_online ? 2u : 1u; }

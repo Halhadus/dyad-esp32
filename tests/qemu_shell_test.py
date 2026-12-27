@@ -164,7 +164,7 @@ def main():
             wire.send_cmd("log stats", ["mode=", "total=", "ring="])
             wire.send_cmd("log mode normal", ["mode=normal"])
             wire.send_cmd("trace", ["events="])
-            wire.send_cmd("irq", ["storm_limit=", "gdma_rx0"])
+            wire.send_cmd("irq", ["storm_limit=", "cpu1_park_us=", "smp_ipi", "gdma_rx0"])
             wire.send_cmd("dma", ["tx", "rx"])
             wire.send_cmd("accel", ["aes"])
             wire.send_cmd("rgroup", ["root", "wt="])
@@ -178,7 +178,13 @@ def main():
             wire.send_cmd("mounts", ["/"])
             wire.send_cmd("perf", ["ccount=", "mhz="])
             wire.send_cmd("bootinfo", ["kernel=0x", "stage0=19"])
+            mem_free = r"internal: (\d+)/"
+            mem_before = re.search(mem_free, wire.send_cmd("mem", ["internal:"]))
+            assert mem_before is not None
             wire.send_cmd("selftest", ["dsp: PASS", "cache: PASS", "timer: PASS", "heap: PASS", "selftest: PASS"])
+            mem_after = re.search(mem_free, wire.send_cmd("mem", ["internal:"]))
+            assert mem_after is not None and mem_before.group(1) == mem_after.group(1)
+            print("[PASS] DSP self-test leaves the shell heap unchanged")
             wire.send_cmd("pwd", ["/"])
             wire.send_cmd("uptime", [" s"])
             wire.send_cmd("mem", ["internal:", "psram:"])

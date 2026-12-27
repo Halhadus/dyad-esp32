@@ -39,6 +39,7 @@ void irq_balance(void);
 void irq_enable_line(int cpu_int);
 void irq_disable_line(int cpu_int);
 void irq_dispatch(int cpu_int);
+void irq_account_cpu1_park(ktime_t elapsed);
 void irq_set_source_mask(int core, int source, bool unmask);
 void irq_set_storm_limit(uint32_t max_per_10ms);
 int  irq_format_stats(char *buf, size_t n);

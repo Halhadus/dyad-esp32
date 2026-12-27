@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
 #include <dyad/dev.h>
+#include <dyad/sched.h>
 #include <uapi/dyad/ioctl.h>
 
-extern void     sched_lazy_coproc_trap(int cp);
 extern uint32_t arch_ccount(void);
 extern void     pie_add_i8(const int8_t *a, const int8_t *b, int8_t *out, int count16);
 extern void     pie_sub_i8(const int8_t *a, const int8_t *b, int8_t *out, int count16);
@@ -17,12 +17,8 @@ extern void     fpu_vec_mul_f32(const float *a, const float *b, float *out, int 
 
 static uint32_t dsp_selftest_mask = 0;
 
-static uint32_t run_dsp_selftest(bool force_enable)
+static uint32_t dsp_selftest_vectors(void)
 {
-    if (force_enable) {
-        sched_lazy_coproc_trap(0);
-        sched_lazy_coproc_trap(3);
-    }
     uint32_t mask = 0;
 
     int8_t a8[16] __aligned(16), b8[16] __aligned(16), o8[16] __aligned(16);
@@ -45,6 +41,23 @@ static uint32_t run_dsp_selftest(bool force_enable)
     uint32_t fbits = fpu_dot_f32(af, bf, 4);
     if (fbits == 0x41a00000u) mask |= BIT(2);
 
+    return mask;
+}
+
+static uint32_t run_dsp_selftest(void)
+{
+    /* The test uses the local registers temporarily, without changing their owner. */
+    struct coproc_ctx saved;
+    uint32_t flags = arch_irq_save();
+    uint32_t enabled = arch_cpenable_get();
+    arch_cpenable_set(enabled | BIT(0) | BIT(3));
+    arch_cp0_save(saved.fpu);
+    arch_cp3_save(saved.pie);
+    uint32_t mask = dsp_selftest_vectors();
+    arch_cp3_restore(saved.pie);
+    arch_cp0_restore(saved.fpu);
+    arch_cpenable_set(enabled);
+    arch_irq_restore(flags);
     dsp_selftest_mask = mask;
     return mask;
 }
@@ -114,7 +127,7 @@ static int dsp_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void *arg)
     (void)priv; (void)f;
     if (!arg) return -EINVAL;
     if (cmd == DYAD_DSP_SELFTEST) {
-        run_dsp_selftest(false);
+        run_dsp_selftest();
         fill_info(arg);
         return 0;
     }
@@ -145,7 +158,7 @@ static const struct dev_ops dsp_ops = { .read = dsp_read, .ioctl = dsp_ioctl };
 
 static int dsp_dev_init(void)
 {
-    uint32_t ok = run_dsp_selftest(true);
+    uint32_t ok = run_dsp_selftest();
     klog_info("dsp", "PIE/SIMD + FPU self-test mask=0x%x", (unsigned)ok);
     return dev_register("dsp", &dsp_ops, NULL, DEV_F_LOCAL_ONLY);
 }

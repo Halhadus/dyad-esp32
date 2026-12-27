@@ -847,8 +847,9 @@ static void cmd_selftest(int argc, char *argv[])
     int fails = 0;
     struct dyad_dsp_info di;
     int r = sh_dev_ioctl("/dev/dsp", DYAD_O_RDONLY, DYAD_DSP_SELFTEST, &di);
-    sh_printf("dsp: %s (ok=0x%x)\n", r == 0 ? "PASS" : "FAIL", r == 0 ? (unsigned)di.selftest_ok : 0u);
-    if (r < 0) fails++;
+    bool dsp_ok = r == 0 && (di.selftest_ok & 7u) == 7u;
+    sh_printf("dsp: %s (ok=0x%x)\n", dsp_ok ? "PASS" : "FAIL", r == 0 ? (unsigned)di.selftest_ok : 0u);
+    if (!dsp_ok) fails++;
 
     struct dyad_cache_info ci;
     r = sh_dev_ioctl("/dev/cache", DYAD_O_RDONLY, DYAD_CACHE_INFO, &ci);
