@@ -457,7 +457,7 @@ static void cmd_hexdump(int argc, char *argv[])
     vfs_close(fd);
 }
 
-static void cmd_exec(int argc, char *argv[])
+static XIP_TEXT void cmd_exec(int argc, char *argv[])
 {
     if (argc < 2) { sh_err("exec", -EINVAL); return; }
     struct dyad_spawn_attr attr;
@@ -470,12 +470,13 @@ static void cmd_exec(int argc, char *argv[])
     if (pid < 0) { sh_err("exec", pid); return; }
     if (bg) { sh_printf("pid=%d\n", pid); return; }
     int st = 0;
-    for (int i = 0; i < 2500; i++) {
+    ktime_t deadline = ktime_get_us() + 5000000;
+    do {
         int wr = proc_waitpid(pid, &st, DYAD_WAIT_NOHANG);
         if (wr > 0) { sh_printf("pid=%d exited status=%d\n", pid, st); return; }
         if (wr < 0) { sh_err("wait", wr); return; }
         sched_sleep_us(2000);
-    }
+    } while (ktime_get_us() < deadline);
     sh_printf("pid=%d running\n", pid);
 }
 

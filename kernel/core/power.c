@@ -669,15 +669,20 @@ int power_ctl(int op, uint32_t arg)
     return result;
 }
 
+static uint64_t rtc_slow_ticks(void)
+{
+    REG_WRITE(RTC_CNTL_TIME_UPDATE_REG, BIT(31));
+    memw();
+    udelay(40);
+    return ((uint64_t)(REG_READ(RTC_CNTL_TIME1_REG) & 0xffffu) << 32) |
+            REG_READ(RTC_CNTL_TIME0_REG);
+}
+
 static void program_rtc_wakeup_timer(uint32_t wakeup_us)
 {
     if (!wakeup_us) return;
     uint32_t slow_hz = time_rtc_slow_hz();
-    REG_WRITE(RTC_CNTL_TIME_UPDATE_REG, BIT(31));
-    memw();
-    udelay(40);
-    uint64_t now = ((uint64_t)REG_READ(RTC_CNTL_TIME0_REG)) |
-                   ((uint64_t)(REG_READ(RTC_CNTL_TIME1_REG) & 0xffffu) << 32);
+    uint64_t now = rtc_slow_ticks();
     uint64_t ticks = now + ((uint64_t)wakeup_us * (uint64_t)slow_hz) / 1000000ull;
     REG_WRITE(RTC_CNTL_SLP_TIMER0_REG, (uint32_t)(ticks & 0xffffffffu));
     REG_WRITE(RTC_CNTL_SLP_TIMER1_REG, (uint32_t)((ticks >> 32) & 0xffffu) | BIT(16));
@@ -735,6 +740,11 @@ int power_enter_sleep(uint8_t cstate, uint32_t wakeup_us)
     }
     if (cstate == CSTATE_C3 || cstate == CSTATE_C6) {
         ktime_t t0 = ktime_get_us();
+        uint64_t rtc_before = cstate == CSTATE_C6 ? rtc_slow_ticks() : 0;
+        uint32_t saved_dig = REG_READ(RTC_CNTL_DIG_PWC_REG);
+        uint32_t saved_timer0 = REG_READ(RTC_CNTL_SLP_TIMER0_REG);
+        uint32_t saved_timer1 = REG_READ(RTC_CNTL_SLP_TIMER1_REG);
+        uint32_t saved_wake = REG_READ(RTC_CNTL_WAKEUP_STATE_REG) & (BIT(3) << 15);
         if (wakeup_us) program_rtc_wakeup_timer(wakeup_us);
         uint32_t saved_clk = REG_READ(SYSCON_WIFI_CLK_EN_REG);
         uint32_t saved_pwc = REG_READ(RTC_CNTL_PWC_REG);
@@ -750,17 +760,25 @@ int power_enter_sleep(uint8_t cstate, uint32_t wakeup_us)
             __asm__ volatile("waiti 0");
         }
         REG_WRITE(RTC_CNTL_PWC_REG, saved_pwc);
+        REG_WRITE(RTC_CNTL_DIG_PWC_REG, saved_dig);
         REG_WRITE(SYSCON_WIFI_CLK_EN_REG, saved_clk);
         if (wakeup_us) {
-            REG_CLR_BIT(RTC_CNTL_SLP_TIMER1_REG, BIT(16));
+            REG_WRITE(RTC_CNTL_SLP_TIMER0_REG, saved_timer0);
+            REG_WRITE(RTC_CNTL_SLP_TIMER1_REG, saved_timer1);
             REG_CLR_BIT(RTC_CNTL_WAKEUP_STATE_REG, BIT(3) << 15);
-            memw();
+            REG_SET_BIT(RTC_CNTL_WAKEUP_STATE_REG, saved_wake);
         }
+        memw();
         ktime_t dt = ktime_get_us() - t0;
-        if (dt > 0) {
-            idle_residency_us[cstate] += (uint64_t)dt;
-            time_account_suspend_us((uint64_t)dt);
+        uint64_t elapsed = dt > 0 ? (uint64_t)dt : 0;
+        if (cstate == CSTATE_C6) {
+            uint64_t ticks = (rtc_slow_ticks() - rtc_before) & ((1ull << 48) - 1u);
+            uint32_t hz = time_rtc_slow_hz();
+            elapsed = (ticks / hz) * 1000000u + ((ticks % hz) * 1000000u) / hz;
+            if (dt > 0 && elapsed > (uint64_t)dt)
+                time_account_suspend_us(elapsed - (uint64_t)dt);
         }
+        idle_residency_us[cstate] += elapsed;
         if (parked) smp_unpark_ap();
         last_cstate[0] = cstate;
         return 0;

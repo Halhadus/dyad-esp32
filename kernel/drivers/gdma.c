@@ -1493,8 +1493,22 @@ int gdma_bench_concurrent(size_t bytes, uint32_t *out_us)
     uint8_t *c = kmemalign(32u, bytes, MEM_INTERNAL | MEM_DMA);
     uint8_t *d = kmemalign(32u, bytes, MEM_INTERNAL | MEM_DMA);
     if (!a || !b || !c || !d) { kfree(a); kfree(b); kfree(c); kfree(d); return -ENOMEM; }
-    memset(a, 0x5au, bytes); memset(b, 0x00u, bytes);
-    memset(c, 0xa5u, bytes); memset(d, 0x00u, bytes);
+    for (size_t i = 0; i < bytes; i++) {
+        a[i] = (uint8_t)(i ^ 0x5au);
+        c[i] = (uint8_t)(i ^ 0xa5u);
+    }
+    memset(b, 0, bytes);
+    memset(d, 0, bytes);
+    uint32_t dma_before = gdma_sram_bytes;
+    uint32_t fallback_before = cpu_fallback_bytes;
+    uint32_t submitted_before = gdma_async_submitted;
+    uint32_t completed_before = gdma_async_completed;
+    int sync_rc = gdma_memcpy(b, a, bytes);
+    if (sync_rc < 0 || memcmp(b, a, bytes) != 0) {
+        kfree(a); kfree(b); kfree(c); kfree(d);
+        return sync_rc < 0 ? sync_rc : -EIO;
+    }
+    memset(b, 0, bytes);
     ktime_t t0 = ktime_get_us();
     int r1 = gdma_memcpy_async(b, a, bytes, NULL, NULL);
     int r2 = gdma_memcpy_async(d, c, bytes, NULL, NULL);
@@ -1509,8 +1523,16 @@ int gdma_bench_concurrent(size_t bytes, uint32_t *out_us)
     }
     ktime_t dt = ktime_get_us() - t0;
     if (out_us) *out_us = (dt >= 0) ? (uint32_t)dt : 0u;
-    /* Only free buffers if transfers finished or were canceled cleanly (never UAF active DMA). */
-    if (w1 >= 0 || r1 < 0) { kfree(a); kfree(b); }
-    if (w2 >= 0 || r2 < 0) { kfree(c); kfree(d); }
-    return (r1 >= 0 && r2 >= 0 && w1 >= 0 && w2 >= 0) ? 0 : -EIO;
+    bool match = gdma_sram_bytes - dma_before >= 3u * bytes &&
+                 cpu_fallback_bytes == fallback_before &&
+                 gdma_async_submitted - submitted_before >= 2u &&
+                 gdma_async_completed - completed_before >= 2u &&
+                 r1 >= 0 && r2 >= 0 && w1 >= 0 && w2 >= 0 &&
+                 memcmp(a, b, bytes) == 0 && memcmp(c, d, bytes) == 0;
+    /* The heap defers freeing any buffer still pinned by a timed-out request. */
+    kfree(a);
+    kfree(b);
+    kfree(c);
+    kfree(d);
+    return match ? 0 : -EIO;
 }

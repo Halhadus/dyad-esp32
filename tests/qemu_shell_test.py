@@ -263,11 +263,11 @@ def main():
             assert heap_after is not None and heap_before.group() == heap_after.group()
             print("[PASS] UIO claim and release without IRQ leaves the internal heap unchanged")
             wire.send_cmd("bench core", ["PASS bench_done", "exited status=0"], timeout=12.0)
-            test_process_exit(wire, fixture)
             dma_errors = r"timeouts=\d+ errors=\d+"
             errors_before = re.search(dma_errors, wire.send_cmd("dma", ["timeouts="]))
             assert errors_before is not None
-            hardware_expected = ["PASS sha_all mask=127", "PASS gptimers mask=15"]
+            hardware_expected = ["PASS gdma_copies", "PASS sha_all mask=127", "PASS gptimers mask=15",
+                                 "PASS fpu_context", "PASS pie_context", "PASS uio_irq", "PASS gdma_hw_delta timeouts=0 errors=0"]
             if args.hardware_bench:
                 hardware_expected += ["PASS bench_hw_done", "exited status=0"]
             for _ in range(3):
@@ -276,6 +276,11 @@ def main():
             errors_after = re.search(dma_errors, wire.send_cmd("dma", ["timeouts="]))
             assert errors_after is not None and errors_before.group() == errors_after.group()
             print("[PASS] SHA and all four GPTimers in three consecutive hardware benchmark runs")
+
+            test_process_exit(wire, fixture)
+            wire.send_cmd("exec /bin/normal-exit.elf", ["proc_exit_probe ready", "exited status=17"])
+            wire.send_cmd("sleep light 10", ["woke from light sleep"])
+            wire.send_cmd("exec /bin/hello.elf", ["exited status=2"])
 
             # Verify binary dyadctl framing still coexists on the exact same serial port
             assert dyadctl.xfer(wire, dyadctl.HC_PING)[2] == b"PONG"

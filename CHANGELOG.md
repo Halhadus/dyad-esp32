@@ -3,6 +3,14 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [0.9.005] - 2026-12-27
+
+- Validate the World 1 gate readback encoding observed on ESP32-S3 v0.2 and verify a trusted transition before entering protected ELF code.
+- Move protection setup and shell launch code out of IRAM. Wake eligible CPU1 work and bound foreground waits by elapsed time.
+- Attribute IRQ counts and time to the interrupt source. Verify runtime DMA copies, DMA deltas, UIO interrupts and coprocessor state in the hardware benchmark.
+- Save and restore user PIE registers even when a PIE instruction does not trap on first use.
+- Restore RTC and retention configuration after light sleep.
+
 ## [0.9.004] - 2026-12-27
 
 - Wake parked CPU1 promptly when a user thread is pinned to it, and report parking time separately from IRQ work.

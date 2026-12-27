@@ -78,7 +78,9 @@ python3 tests/qemu_shell_test.py build/flash.bin --qemu qemu-system-xtensa
 - GDMA boot copies passed for SRAM and Quad PSRAM, including PSRAM-to-PSRAM. UART1/2 loopback and TWAI self-reception passed.
 - The signed `0.9.001` kernel was updated in place on encrypted flash and booted successfully. Repeated `bench hw` runs passed all four GPTimers.
 - Board tests on `0.9.002` confirmed ELF arena reuse before `wait`, stable ELF-launch DMA counters, and passing core and hardware benchmarks. The hardware SHA benchmark still recorded DMA timeouts. Board tests on `0.9.003` showed those timeouts cleared and no persistent heap change after repeated IRQ-free UIO claims.
-- World 1 entry-register readback still differs from the written address on the board.
+- On `0.9.004`, the board passed repeated DSP self-tests without retaining heap memory, CPU1 parking accounting, and cross-core process teardown.
+- For `0.9.005`, run `bench hw` for synchronous and asynchronous GDMA, UIO timer IRQ, and concurrent FPU/PIE register preservation. The benchmark also checks the GDMA timeout and error deltas.
+- On the board, check `sleep light 10` followed by `run /bin/hello.elf`. For World 1, run `./dyad ctl --port /dev/ttyACM0 exec /bin/protected-hello.elf --protected` and collect its reported PID with `wait`. The program should exit with status 2 after the kernel confirms the World 1 transition. QEMU lacks the World Controller registers.
 
 ### Known QEMU Notes
 

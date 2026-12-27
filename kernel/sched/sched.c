@@ -154,10 +154,18 @@ struct thread *thread_create_user(struct proc *p, const char *name, void (*entry
     if (ssz < 1024) return NULL;
     void *stk = (attr && attr->stack) ? attr->stack : kmalloc(ssz, MEM_INTERNAL | MEM_ZERO);
     if (!stk) return NULL;
+    /* PIE opcodes can execute without a coprocessor-disabled exception.
+       Give user threads a saved context before they can use those registers. */
+    struct coproc_ctx *cp = kmemalign(16, sizeof(*cp), MEM_INTERNAL | MEM_ZERO);
+    if (!cp) {
+        if (!(attr && attr->stack)) kfree(stk);
+        return NULL;
+    }
     uint32_t f = spin_lock_irqsave(&sched_lock);
     struct thread *t = proc_exiting(p) ? NULL : alloc_thread_slot();
     if (!t) {
         spin_unlock_irqrestore(&sched_lock, f);
+        kfree(cp);
         if (!(attr && attr->stack)) kfree(stk);
         return NULL;
     }
@@ -172,6 +180,8 @@ struct thread *thread_create_user(struct proc *p, const char *name, void (*entry
     t->stack_size = ssz;
     t->stack_owned = !(attr && attr->stack);
     t->flags = (attr && (attr->flags & DYAD_THREAD_DETACHED)) ? TH_F_DETACHED : 0;
+    t->coproc = cp;
+    t->coproc_mask = BIT(3);
     t->state = TH_READY;
     stack_canary_stamp(t);
     arch_ctx_init(t, arch_trampoline);
@@ -180,7 +190,7 @@ struct thread *thread_create_user(struct proc *p, const char *name, void (*entry
         list_add_tail(&t->proc_node, &p->threads);
     }
 #ifndef HOST_TEST
-    bool wake_cpu1 = (t->cpumask & 3u) == BIT(1) && cpu_id() == 0;
+    bool wake_cpu1 = (t->cpumask & BIT(1)) && cpu_id() == 0 && smp_online_count() > 1u;
     if (wake_cpu1) need_resched[1] = true;
 #endif
     spin_unlock_irqrestore(&sched_lock, f);
@@ -406,7 +416,8 @@ static void coproc_update_on_switch(int c, struct thread *next)
         uint32_t bit = idx ? BIT(3) : BIT(0);
         struct thread *owner = coproc_owner[c][idx];
         if (owner && owner != next &&
-            (!CONFIG_LAZY_COPROC || owner->cpumask != BIT((unsigned)c))) {
+            (!CONFIG_LAZY_COPROC || (idx && owner->proc && owner->proc->pid != 0) ||
+             owner->cpumask != BIT((unsigned)c))) {
             struct coproc_ctx *old = owner->coproc;
             arch_cpenable_set(bit);
             if (idx) arch_cp3_save(old->pie);
@@ -414,7 +425,8 @@ static void coproc_update_on_switch(int c, struct thread *next)
             coproc_owner[c][idx] = NULL;
         }
         if (!next || !(next->coproc_mask & bit)) continue;
-        if (!CONFIG_LAZY_COPROC && coproc_owner[c][idx] != next) {
+        if ((!CONFIG_LAZY_COPROC || (idx && next->proc && next->proc->pid != 0)) &&
+            coproc_owner[c][idx] != next) {
             struct coproc_ctx *ctx = next->coproc;
             arch_cpenable_set(bit);
             if (idx) arch_cp3_restore(ctx->pie);

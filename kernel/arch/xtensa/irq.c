@@ -30,6 +30,7 @@ struct irq_action {
     int8_t next;
     bool attached;
     bool storm_masked;
+    bool masked;
 };
 
 static struct irq_action actions[IRQ_MAX_ACTIONS];
@@ -496,6 +497,7 @@ int irq_attach_ex(int core, int source, int cpu_int, const char *name,
     s->total_us = 0;
     s->window_start_us = 0;
     s->storm_masked = false;
+    s->masked = false;
     s->attached = true;
     if (is_new) {
         s->next = line_head[core][cpu_int];
@@ -569,7 +571,7 @@ int irq_set_affinity(int source, int target_core)
                     *pp = actions[cur].next;
                     actions[cur].next = line_head[target_core][i];
                     line_head[target_core][i] = cur;
-                    bool masked = actions[cur].storm_masked;
+                    bool masked = actions[cur].storm_masked || actions[cur].masked;
 #ifndef HOST_TEST
                     REG_WRITE(c ? INT_CORE1_MAP(source) : INT_CORE0_MAP(source), S3_IRQ_DISCONNECTED);
                     if (!masked)
@@ -608,7 +610,7 @@ void irq_balance(void)
             if (!irq_line_routable(i)) continue;
             int8_t cur = line_head[busy][i];
             if (cur >= 0 && line_head[idle][i] < 0 && actions[cur].attached &&
-                !actions[cur].storm_masked && actions[cur].count > 100u) {
+                !actions[cur].storm_masked && !actions[cur].masked && actions[cur].count > 100u) {
                 int src = actions[cur].source;
                 line_head[busy][i] = actions[cur].next;
                 actions[cur].next = -1;
@@ -673,73 +675,87 @@ void irq_dispatch(int cpu_int)
 {
     if (cpu_int < 0 || cpu_int >= 32) return;
     int c = cpu_id();
-    ktime_t t0 = ktime_get_us();
-    struct {
-        irq_handler_t fn;
-        irq_handler_t th;
-        void *arg;
-        int16_t src;
-        int8_t idx;
-    } pending[8];
+    ktime_t now = ktime_get_us();
+    uint8_t pending[IRQ_MAX_ACTIONS];
+    uint8_t sources[IRQ_MAX_ACTIONS];
+    bool measured[IRQ_MAX_ACTIONS];
     int np = 0;
 
-    bool park_ipi = c == 1 && cpu_int == CPU_INT_SW_IPI;
+#ifndef HOST_TEST
+    uint32_t status[4];
+    uintptr_t base = c ? INT_CORE1_MAP(0) : INT_CORE0_MAP(0);
+    for (unsigned i = 0; i < ARRAY_SIZE(status); i++)
+        status[i] = REG_READ(base + 0x18cu + 4u * i);
+#endif
     uint32_t f = spin_lock_irqsave(&irq_lock);
-    uint64_t park_before = park_ipi ? cpu1_park_us : 0;
+    unsigned attached = 0;
+    for (int8_t cur = line_head[c][cpu_int]; cur >= 0; cur = actions[cur].next) {
+        const struct irq_action *s = &actions[cur];
+        if (!s->attached || s->storm_masked || s->masked) continue;
+        attached++;
+    }
     for (int8_t cur = line_head[c][cpu_int]; cur >= 0; cur = actions[cur].next) {
         struct irq_action *s = &actions[cur];
-        if (!s->attached || s->storm_masked) continue;
-        if (t0 - s->window_start_us >= 10000) {
-            s->window_start_us = t0;
-            s->window_count = 0;
-        }
-        s->window_count++;
-        if (s->window_count > storm_limit_per_10ms) {
-            s->storm_masked = true;
+        if (!s->attached || s->storm_masked || s->masked) continue;
+        bool active = attached == 1u;
 #ifndef HOST_TEST
-            REG_WRITE((c == 0) ? INT_CORE0_MAP(s->source) : INT_CORE1_MAP(s->source), S3_IRQ_DISCONNECTED);
+        active |= (status[(unsigned)s->source / 32u] & BIT((unsigned)s->source % 32u)) != 0;
 #endif
-            continue;
+        /* Shared handlers still acknowledge their own peripheral status. */
+        if (active) {
+            if (now - s->window_start_us >= 10000) {
+                s->window_start_us = now;
+                s->window_count = 0;
+            }
+            if (++s->window_count > storm_limit_per_10ms && cpu_int != CPU_INT_SW_IPI) {
+                s->storm_masked = true;
+#ifndef HOST_TEST
+                REG_WRITE(base + 4u * s->source, S3_IRQ_DISCONNECTED);
+#endif
+                continue;
+            }
+            s->count++;
+            total_irqs++;
         }
-        s->count++;
-        total_irqs++;
-        if (np < 8) {
-            pending[np].fn = s->fn;
-            pending[np].th = s->thread_fn;
-            pending[np].arg = s->arg;
-            pending[np].src = s->source;
-            pending[np].idx = cur;
-            np++;
-        }
+        measured[np] = active;
+        sources[np] = (uint8_t)s->source;
+        pending[np++] = (uint8_t)cur;
     }
+    uint64_t park_before = cpu1_park_us;
     spin_unlock_irqrestore(&irq_lock, f);
     if (!np) return;
 
+    uint32_t line_us = 0;
     trace_record_event(TRACE_IRQ_ENTER, 4, (uint32_t)cpu_int, (uint32_t)c);
     for (int i = 0; i < np; i++) {
-        if (pending[i].fn) pending[i].fn(pending[i].arg);
-        if (pending[i].th) {
-            uint32_t lf = spin_lock_irqsave(&irq_lock);
-            struct irq_action *s = &actions[pending[i].idx];
-            bool ok = s->attached && s->source == pending[i].src;
-            struct work_item *bh = ok ? &s->bh : NULL;
-            spin_unlock_irqrestore(&irq_lock, lf);
-            if (bh) (void)work_submit(bh, pending[i].th, pending[i].arg);
+        f = spin_lock_irqsave(&irq_lock);
+        struct irq_action *s = &actions[pending[i]];
+        bool same = s->attached && !s->masked && !s->storm_masked && s->source == sources[i];
+        irq_handler_t fn = same ? s->fn : NULL;
+        irq_handler_t th = same ? s->thread_fn : NULL;
+        void *arg = s->arg;
+        spin_unlock_irqrestore(&irq_lock, f);
+        if (!same) continue;
+        ktime_t start = ktime_get_us();
+        if (fn) fn(arg);
+        ktime_t elapsed = ktime_get_us() - start;
+        f = spin_lock_irqsave(&irq_lock);
+        uint64_t parked = c == 1 && sources[i] == ETS_FROM_CPU_1_SOURCE
+                          ? cpu1_park_us - park_before : 0;
+        uint64_t active = elapsed > 0 && (uint64_t)elapsed > parked
+                          ? (uint64_t)elapsed - parked : 0;
+        uint32_t max_us = (uint32_t)MIN(active, UINT32_MAX);
+        same = s->attached && s->source == sources[i];
+        struct work_item *bh = same && th == s->thread_fn && th ? &s->bh : NULL;
+        if (same && measured[i]) {
+            s->total_us += active;
+            if (max_us > s->max_lat_us) s->max_lat_us = max_us;
         }
+        spin_unlock_irqrestore(&irq_lock, f);
+        if (bh) (void)work_submit(bh, th, arg);
+        line_us += MIN(max_us, UINT32_MAX - line_us);
     }
-    ktime_t dt = ktime_get_us() - t0;
-    f = spin_lock_irqsave(&irq_lock);
-    uint64_t parked = park_ipi ? cpu1_park_us - park_before : 0;
-    uint64_t active = dt > 0 && (uint64_t)dt > parked ? (uint64_t)dt - parked : 0;
-    uint32_t active_max = (uint32_t)MIN(active, UINT32_MAX);
-    for (int i = 0; i < np; i++) {
-        struct irq_action *s = &actions[pending[i].idx];
-        if (!s->attached || s->source != pending[i].src) continue;
-        s->total_us += active;
-        if (active_max > s->max_lat_us) s->max_lat_us = active_max;
-    }
-    spin_unlock_irqrestore(&irq_lock, f);
-    trace_record_event(TRACE_IRQ_EXIT, 4, (uint32_t)cpu_int, active_max);
+    trace_record_event(TRACE_IRQ_EXIT, 4, (uint32_t)cpu_int, line_us);
 }
 
 void irq_set_source_mask(int core, int source, bool unmask)
@@ -747,24 +763,20 @@ void irq_set_source_mask(int core, int source, bool unmask)
     if (core < 0 || core >= CONFIG_MAX_CORES || source < 0 || source >= IRQ_MAX_SOURCES)
         return;
     uint32_t f = spin_lock_irqsave(&irq_lock);
+    for (int line = 0; line < 32; line++) {
+        for (int8_t cur = line_head[core][line]; cur >= 0; cur = actions[cur].next) {
+            struct irq_action *s = &actions[cur];
+            if (!s->attached || s->source != source) continue;
+            s->masked = !unmask;
+            if (unmask) s->storm_masked = false;
 #ifndef HOST_TEST
-    uint32_t map = (core == 0) ? INT_CORE0_MAP(source) : INT_CORE1_MAP(source);
-    if (!unmask) {
-        REG_WRITE(map, S3_IRQ_DISCONNECTED);
-    } else {
-        for (int i = 0; i < 32; i++) {
-            for (int8_t cur = line_head[core][i]; cur >= 0; cur = actions[cur].next) {
-                if (actions[cur].attached && actions[cur].source == source &&
-                    (actions[cur].fn || actions[cur].thread_fn)) {
-                    actions[cur].storm_masked = false;
-                    REG_WRITE(map, (uint32_t)i);
-                    i = 32;
-                    break;
-                }
-            }
+            uintptr_t map = core ? INT_CORE1_MAP(source) : INT_CORE0_MAP(source);
+            REG_WRITE(map, unmask ? (uint32_t)line : S3_IRQ_DISCONNECTED);
+#endif
+            spin_unlock_irqrestore(&irq_lock, f);
+            return;
         }
     }
-#endif
     spin_unlock_irqrestore(&irq_lock, f);
 }
 

@@ -38,7 +38,7 @@ test_comm_mmio: test_comm_mmio.c ../kernel/core/bus_proto.c ../kernel/core/cap_m
 	../kernel/drivers/can.c ../kernel/drivers/uhci.c ../kernel/arch/xtensa/regs.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter-out ../kernel/drivers/% %.h,$^)
 
-test_timer_dma_mmio: test_timer_dma_mmio.c ../kernel/drivers/gptimer.c ../kernel/drivers/gdma.c ../kernel/arch/xtensa/regs.h
+test_timer_dma_mmio: test_timer_dma_mmio.c ../kernel/drivers/gptimer.c ../kernel/drivers/gdma.c ../kernel/arch/xtensa/regs.h ../kernel/arch/xtensa/wcl.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $<
 
 test_coproc_lazy test_coproc_eager: test_coproc.c ../kernel/sched/sched.c ../kernel/include/dyad/irq.h

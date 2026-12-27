@@ -236,13 +236,23 @@ void trap_handler_c(uint32_t *frame, uint32_t cause, uint32_t vaddr)
     struct thread *thread = current_thread();
     struct proc *p = thread ? thread->proc : NULL;
     if (p && p->protected && (frame[17] & BIT(5))) {
-        bool cause_ok = (cause == 1 || cause == 4);
-        if (cause == 32 || cause == 35) cause_ok = true;
+        bool cause_ok = cause == 1 || cause == 4 || cause == 32 || cause == 35;
+        uintptr_t base = (uintptr_t)p->image_base;
         if (!arch_world_trap() || arch_world_fault() ||
-            frame[16] - ((uintptr_t)p->image_base + PROC_WORLD1_VECTOR_SIZE) >= APP_IRAM_SIZE - PROC_WORLD1_VECTOR_SIZE ||
-            frame[1] - (uintptr_t)p->user_stack > PROC_USER_STACK ||
-            !cause_ok)
+            frame[1] - (uintptr_t)p->user_stack > PROC_USER_STACK || !cause_ok)
             proc_exit(p, -EFAULT);
+        if (!p->world_started) {
+            /* Only kernel-written instructions execute before WCL confirms World 1. */
+            if (frame[16] != base + PROC_WORLD1_PROBE_OFFSET) proc_exit(p, -EFAULT);
+            if (cause == 1) {
+                p->world_started = true;
+                frame[16] = (uintptr_t)p->brk_base;
+                return;
+            }
+            if (cause != 4) proc_exit(p, -EFAULT);
+        } else if (frame[16] - (base + PROC_WORLD1_VECTOR_SIZE) >= APP_IRAM_SIZE - PROC_WORLD1_VECTOR_SIZE) {
+            proc_exit(p, -EFAULT);
+        }
     }
     if (cause == 4) {
         uint32_t pending, enabled;

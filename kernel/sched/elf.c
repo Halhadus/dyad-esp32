@@ -99,7 +99,7 @@ static spinlock_t arena_lock = SPINLOCK_INIT;
 static uint32_t app_in_use;
 #endif
 
-static int elf_load_profile(const void *data, size_t len, void **entry_out,
+static XIP_TEXT int elf_load_profile(const void *data, size_t len, void **entry_out,
                             void **base_out, size_t *size_out, bool protected)
 {
 #ifdef HOST_TEST
@@ -300,6 +300,8 @@ static void user_enter(struct proc *p)
         frame.word[23] = 1u;
     }
     if (p->protected) {
+        p->world_started = false;
+        frame.word[16] = (uintptr_t)p->image_base + PROC_WORLD1_PROBE_OFFSET;
         frame.word[17] |= BIT(5);
         arch_irq_save();
         arch_world_prepare(&frame);
@@ -332,7 +334,7 @@ static void user_proc_trampoline(void *arg)
     proc_exit(p, rc);
 }
 
-static int spawn_image(const char *path, char *const argv[], const struct dyad_spawn_attr *attr,
+static XIP_TEXT int spawn_image(const char *path, char *const argv[], const struct dyad_spawn_attr *attr,
                        const uint8_t *digest, const void *checkpoint, size_t checkpoint_size,
                        const struct proc_snapshot *snapshot)
 {

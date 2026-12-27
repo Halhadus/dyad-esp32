@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <dyad/kernel.h>
 #include "../kernel/arch/xtensa/regs.h"
+#include "../kernel/arch/xtensa/wcl.h"
 
 static uint32_t registers[0xd0000 / sizeof(uint32_t)];
 static unsigned pm_refs[32];
@@ -151,8 +152,20 @@ static void test_dma(void)
     puts("[PASS] GDMA polling observes whole-chain TX completion and rejects errors");
 }
 
+static void test_wcl_readback(void)
+{
+    assert(wcl_address_readback(0x4038ff24, 0x4038ff24, false));
+    assert(wcl_address_readback(0x4038ff24, 0x0038ff24, true));
+    assert(!wcl_address_readback(0x4038ff24, 0x0038ff24, false));
+    assert(!wcl_address_readback(0x4038ff24, 0x0038ff20, true));
+    assert(!wcl_address_readback(0x4038ff24, 0, true));
+    assert(!wcl_address_readback(0x42000000, 0x02000000, true));
+    puts("[PASS] World 1 IRAM readback accepts only the v0.2 address encoding");
+}
+
 int main(void)
 {
+    test_wcl_readback();
     test_timer();
     test_dma_copy_teardown();
     test_dma();

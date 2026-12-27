@@ -2,6 +2,7 @@
 #include <dyad/kernel.h>
 #include <dyad/proc.h>
 #include "regs.h"
+#include "wcl.h"
 
 #define PMS_BASE 0x600c1000u
 #define PMS_SPLIT_LOCK (PMS_BASE + 0xc0u)
@@ -30,7 +31,7 @@ static uint32_t split_register(uint32_t iram)
     return value;
 }
 
-int arch_pms_init(void)
+XIP_TEXT int arch_pms_init(void)
 {
     if (!CONFIG_PMS_KERNEL_TEXT) return -EOPNOTSUPP;
     if ((REG_READ(PMS_SPLIT_LOCK) | REG_READ(PMS_IRAM_LOCK) | REG_READ(PMS_DRAM_LOCK)) & 1u)
@@ -82,6 +83,7 @@ int arch_pms_init(void)
 #define WCL_TRIGGER (WCL_BASE + 0x140u)
 #define WCL_PREPARE (WCL_BASE + 0x144u)
 #define WCL_UPDATE (WCL_BASE + 0x148u)
+#define WCL_CANCEL (WCL_BASE + 0x14cu)
 #define PMS_IRAM_W1 (PMS_BASE + 0xdcu)
 #define PMS_PIF_W1 (PMS_BASE + 0x138u)
 #define PMS_RTC_W1 (PMS_BASE + 0x14cu)
@@ -97,8 +99,11 @@ int arch_pms_init(void)
 
 extern char _vector_base[];
 extern char _protected_gate[];
+extern const uint32_t _world1_probe_instruction[];
+extern int efuse_get_chip_rev(uint8_t *major, uint8_t *minor);
 static bool world_ready;
 static bool world_fault;
+static bool world_rev_02;
 static unsigned world_arena;
 static const uintptr_t monitor[] = { PMS_BASE + 0xe8u, PMS_BASE + 0x108u, PMS_BASE + 0x1a0u };
 
@@ -119,7 +124,7 @@ static void world_violation_irq(void *arg)
     }
 }
 
-int arch_world_init(void)
+XIP_TEXT int arch_world_init(void)
 {
     if (!CONFIG_WORLD1) return -EOPNOTSUPP;
     if (REG_READ(PMS_SPLIT_LOCK) & 1u) return -EBUSY;
@@ -151,8 +156,15 @@ int arch_world_init(void)
     memw();
     uint32_t actual[ARRAY_SIZE(regs)];
     uint32_t mismatch = 0;
+    uint8_t major, minor;
+    efuse_get_chip_rev(&major, &minor);
+    world_rev_02 = major == 0 && minor == 2;
     for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) {
         actual[i] = REG_READ(regs[i]);
+        /* ESP32-S3 v0.2 reads the SRAM instruction address of entry 1
+         * without bit 30. The write still uses the CPU instruction address. */
+        if (regs[i] == WCL_BASE && values[i] < APP_IRAM &&
+            wcl_address_readback(values[i], actual[i], world_rev_02)) continue;
         if (actual[i] != values[i]) mismatch |= BIT(i);
     }
     if (mismatch) {
@@ -201,6 +213,7 @@ void arch_world_vectors(unsigned arena)
         }
         vectors[entries[i] / 4u] = (((uint32_t)delta & 0x3ffffu) << 6) | 6u;
     }
+    vectors[PROC_WORLD1_PROBE_OFFSET / 4] = *_world1_probe_instruction;
     __asm__ volatile("memw; isync" ::: "memory");
 }
 
@@ -250,8 +263,23 @@ void arch_world_prepare(struct proc_frame *frame)
         }
         world_arena = arena;
     }
+    uint32_t pc = frame->word[16];
+    uintptr_t code = (uintptr_t)t->proc->image_base + PROC_WORLD1_VECTOR_SIZE;
+    if (!t->proc->world_started) {
+        if (pc != (uintptr_t)t->proc->image_base + PROC_WORLD1_PROBE_OFFSET)
+            proc_exit(t->proc, -EFAULT);
+    } else if (pc - code >= APP_IRAM_SIZE - PROC_WORLD1_VECTOR_SIZE) {
+        proc_exit(t->proc, -EFAULT);
+    }
     REG_WRITE(WCL_PREPARE, BIT(1));
-    REG_WRITE(WCL_TRIGGER, frame->word[16]);
+    REG_WRITE(WCL_TRIGGER, pc);
+    memw();
+    uint32_t trigger = REG_READ(WCL_TRIGGER);
+    if (!wcl_address_readback(pc, trigger, world_rev_02)) {
+        REG_WRITE(WCL_CANCEL, 1);
+        memw();
+        proc_exit(t->proc, -EIO);
+    }
     REG_WRITE(WCL_UPDATE, 1);
     __asm__ volatile("memw; isync" ::: "memory");
 }

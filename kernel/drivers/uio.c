@@ -35,8 +35,7 @@ struct uio_rt {
     volatile uint32_t irq_count;
     uint32_t irq_seen;
     uint8_t  irq_attached;
-    uint8_t  irq_enabled;
-    uint8_t  _pad[2];
+    uint32_t irq_enabled;
     struct dyad_udrv_desc udrv;
 };
 
@@ -98,8 +97,13 @@ static void __attribute__((section(".iram1.text"))) uio_isr(void *arg)
     int idx = (int)(e - uio_table);
     if (idx < 0 || (size_t)idx >= ARRAY_SIZE(uio_table)) return;
     struct uio_rt *rt = &arr[idx];
+    if (!__atomic_exchange_n(&rt->irq_enabled, 0u, __ATOMIC_ACQ_REL)) return;
+    /* Deassert the timer before disconnecting it from the shared CPU line. */
+    if (e->base == DR_SYSTIMER_BASE) {
+        REG_WRITE(SYSTIMER_INT_CLR_REG, BIT(0));
+        memw();
+    }
     irq_set_source_mask(cpu_id(), e->irq_src, false);
-    rt->irq_enabled = 0u;
     (void)__sync_add_and_fetch(&rt->irq_count, 1u);
     wq_wake_all(&rt->wq);
 }
@@ -152,7 +156,7 @@ static XIP_TEXT void uio_release_hw(struct uio_entry *e)
         if (rt->udrv.registered) (void)udrv_unregister(&rt->udrv);
         if (uio_has_irq(e) && rt->irq_attached)
             irq_set_source_mask(0, e->irq_src, false);
-        rt->irq_enabled = 0u;
+        __atomic_store_n(&rt->irq_enabled, 0u, __ATOMIC_RELEASE);
         wq_wake_all(&rt->wq);
     }
     if (e->flags & UIO_F_UART0) uart0_uio_claim(false);
@@ -275,7 +279,7 @@ static XIP_TEXT int uio_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
             rt->irq_attached = 1u;
         }
         if (en & 1u) uio_register_irq(rt, e, idx);
-        rt->irq_enabled = (en & 1u) ? 1u : 0u;
+        __atomic_store_n(&rt->irq_enabled, en & 1u, __ATOMIC_RELEASE);
         irq_set_source_mask(0, e->irq_src, (en & 1u) != 0u);
         spin_unlock_irqrestore(&uio_lock, irq);
         return 0;

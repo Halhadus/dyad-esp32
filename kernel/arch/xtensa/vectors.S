@@ -289,6 +289,12 @@ arch_resume_user:
 _protected_gate:
     j       _vec_user_exc
 
+    .align 4
+    .global _world1_probe_instruction
+_world1_probe_instruction:
+    syscall
+    .byte 0
+
     .section .iram1.text, "ax"
     .align 4
 _trap_debug:

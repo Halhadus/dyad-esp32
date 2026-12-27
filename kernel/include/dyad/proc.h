@@ -17,6 +17,7 @@
 #define PROC_USER_STACK 4096u
 #define PROC_FRAME_WORDS 76u
 #define PROC_WORLD1_VECTOR_SIZE 0x400u
+#define PROC_WORLD1_PROBE_OFFSET 0x3f0u
 #define PROC_WORLD1_STRIDE (APP_DRAM_SIZE + PROC_USER_STACK)
 
 struct proc_frame { uint32_t word[PROC_FRAME_WORDS]; };
@@ -72,6 +73,7 @@ struct proc {
     struct proc_frame *resume_frame;
     bool local_objects_used;
     bool protected;
+    bool world_started;
     uint8_t arena;
     size_t image_size;
     bool brk_allocating;

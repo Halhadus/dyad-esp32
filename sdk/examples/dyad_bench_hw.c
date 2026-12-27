@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/app.h>
+#include "bench_gdma.h"
 
 static int eq(const uint8_t *a, const uint8_t *b, size_t n)
 {
@@ -41,9 +42,108 @@ static void spin_ms(uint32_t ms)
     dyad_syscall(SYS_nanosleep, (long)&ts, 0, 0, 0, 0, 0);
 }
 
+static int timer_uio_reg(int fd, uint32_t off, uint32_t *value, int write)
+{
+    struct dyad_uio_reg reg = { .offset = off, .value = *value };
+    int rc = dyad_ioctl(fd, write ? DYAD_UIO_REG_WRITE : DYAD_UIO_REG_READ, &reg);
+    if (rc == 0) *value = reg.value;
+    return rc;
+}
+
+static int test_uio_irq(void)
+{
+    int fd = dyad_open("/dev/uio/systimer", DYAD_O_RDWR, 0);
+    if (fd < 0) return 0;
+    struct dyad_uio_info info;
+    uint32_t op = 1u << 30, hi = 0, lo = 0, zero = 0, one = 1, irq = 1;
+    struct dyad_uio_reg ena = { .offset = 0x64, .mask = 1, .value = 1 };
+    struct dyad_uio_reg work = { .offset = 0x00, .mask = 1u << 24, .value = 1u << 24 };
+    int claimed = dyad_ioctl(fd, DYAD_UIO_CLAIM, &info) == 0;
+    long waited = -DYAD_EINVAL;
+    uint32_t raw = 0;
+    int ok = claimed &&
+             timer_uio_reg(fd, 0x04, &op, 1) == 0;
+    for (unsigned i = 0; ok && i < 100; i++) {
+        ok = timer_uio_reg(fd, 0x04, &op, 0) == 0;
+        if (op & (1u << 29)) break;
+    }
+    ok = ok && (op & (1u << 29)) && timer_uio_reg(fd, 0x40, &hi, 0) == 0 &&
+         timer_uio_reg(fd, 0x44, &lo, 0) == 0;
+    uint32_t target = lo + 800000u;
+    hi = (hi + (target < lo)) & 0xfffffu;
+    ok = ok && timer_uio_reg(fd, 0x1c, &hi, 1) == 0 &&
+         timer_uio_reg(fd, 0x20, &target, 1) == 0 &&
+         timer_uio_reg(fd, 0x34, &zero, 1) == 0 &&
+         timer_uio_reg(fd, 0x50, &one, 1) == 0 &&
+         timer_uio_reg(fd, 0x6c, &one, 1) == 0 &&
+         dyad_ioctl(fd, DYAD_UIO_IRQ_ENABLE, &irq) == 0 &&
+         dyad_ioctl(fd, DYAD_UIO_REG_WRITE, &ena) == 0 &&
+         dyad_ioctl(fd, DYAD_UIO_REG_WRITE, &work) == 0;
+    if (ok) waited = dyad_syscall(SYS_uio_wait, fd, 200, 0, 0, 0, 0);
+    if (claimed) {
+        timer_uio_reg(fd, 0x68, &raw, 0);
+        work.value = 0;
+        ena.value = 0;
+        dyad_ioctl(fd, DYAD_UIO_REG_WRITE, &work);
+        dyad_ioctl(fd, DYAD_UIO_REG_WRITE, &ena);
+        timer_uio_reg(fd, 0x6c, &one, 1);
+        dyad_ioctl(fd, DYAD_UIO_IRQ_ENABLE, &zero);
+        dyad_ioctl(fd, DYAD_UIO_RELEASE, 0);
+    }
+    dyad_close(fd);
+    if (waited != 1) log_kv("uio_irq_detail", 0, "wait_errno", (uint32_t)(-waited), "raw", raw);
+    return ok && waited == 1;
+}
+
+static unsigned dsp_context_ok[2];
+
+static void dsp_context_worker(void *arg)
+{
+    unsigned index = (unsigned)(uintptr_t)arg;
+    int fd = dyad_open("/dev/dsp", DYAD_O_RDONLY, 0);
+    if (fd < 0) return;
+    uint32_t pattern[4] __attribute__((aligned(16))) = {
+        0x3f800000u + index, index + 2u, index + 3u, index + 4u
+    };
+    uint32_t result[4] __attribute__((aligned(16)));
+    uint32_t fp;
+    uintptr_t src = (uintptr_t)pattern, dst = (uintptr_t)result;
+    __asm__ volatile("wfr f0, %1; ee.vld.128.ip q0, %0, 16"
+                     : "+a"(src) : "a"(pattern[0]) : "memory");
+    dyad_syscall(SYS_yield, 0, 0, 0, 0, 0, 0);
+    struct dyad_dsp_info info = {0};
+    int rc = dyad_ioctl(fd, DYAD_DSP_SELFTEST, &info);
+    dyad_syscall(SYS_yield, 0, 0, 0, 0, 0, 0);
+    __asm__ volatile("rfr %0, f0; ee.vst.128.ip q0, %1, 16"
+                     : "=a"(fp), "+a"(dst) :: "memory");
+    dsp_context_ok[index] = 1u | ((rc == 0 && info.selftest_ok == 7u) ? 2u : 0u) |
+                            (fp == pattern[0] ? 4u : 0u) |
+                            (eq((const uint8_t *)result, (const uint8_t *)pattern, sizeof(result)) ? 8u : 0u);
+    dyad_close(fd);
+}
+
+static int test_dsp_context(void)
+{
+    struct dyad_thread_attr attr = { .cpumask = 1u, .prio = 8, .stack_size = 4096 };
+    int a = dyad_thread_create(dsp_context_worker, (void *)0, &attr);
+    int b = dyad_thread_create(dsp_context_worker, (void *)1, &attr);
+    int r1 = a < 0 ? a : dyad_thread_join(a, NULL);
+    int r2 = b < 0 ? b : dyad_thread_join(b, NULL);
+    return r1 == 0 && r2 == 0;
+}
+
 int main(void)
 {
     int fails = 0, ok, fd;
+
+    uint32_t timeouts_before = 0, errors_before = 0, sram = 0, psram = 0;
+    int have_gdma = read_gdma_stats(&timeouts_before, &errors_before, &sram, &psram);
+    fd = dyad_open("/dev/gdma", DYAD_O_RDONLY, 0);
+    struct dyad_gdma_req copies = { .bytes = 256 };
+    ok = fd >= 0 && dyad_ioctl(fd, DYAD_GDMA_ASYNC_BENCH, &copies) == 0;
+    if (fd >= 0) dyad_close(fd);
+    log_kv("gdma_copies", ok, NULL, 0, NULL, 0);
+    if (!ok) fails++;
 
     /* 1. AES modes round-trip (CBC, CTR, OFB, CFB8, CFB128) + GCM AAD tag check */
     static const uint8_t modes[] = {
@@ -314,6 +414,24 @@ int main(void)
     log_kv("procfs", ok, "ok", pok, "tot", (uint32_t)(sizeof(procs) / sizeof(procs[0])));
     if (!ok) fails++;
 
+    int joined = test_dsp_context();
+    ok = joined && (dsp_context_ok[0] & dsp_context_ok[1] & 7u) == 7u;
+    log_kv("fpu_context", ok, "worker0", dsp_context_ok[0], "worker1", dsp_context_ok[1]);
+    if (!ok) fails++;
+    ok = joined && (dsp_context_ok[0] & dsp_context_ok[1] & 11u) == 11u;
+    log_kv("pie_context", ok, "worker0", dsp_context_ok[0], "worker1", dsp_context_ok[1]);
+    if (!ok) fails++;
+
+    ok = test_uio_irq();
+    log_kv("uio_irq", ok, NULL, 0, NULL, 0);
+    if (!ok) fails++;
+
+    uint32_t timeouts = 0, errors = 0;
+    ok = have_gdma && read_gdma_stats(&timeouts, &errors, &sram, &psram) &&
+         timeouts == timeouts_before && errors == errors_before;
+    log_kv("gdma_hw_delta", ok, "timeouts", timeouts - timeouts_before,
+           "errors", errors - errors_before);
+    if (!ok) fails++;
     log_kv("bench_hw_done", fails == 0, "fails", (uint32_t)fails, NULL, 0);
     return fails;
 }
