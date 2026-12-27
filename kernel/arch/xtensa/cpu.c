@@ -247,11 +247,14 @@ void trap_handler_c(uint32_t *frame, uint32_t cause, uint32_t vaddr)
             if (cause == 1) {
                 p->world_started = true;
                 frame[16] = (uintptr_t)p->brk_base;
+                klog_info("pms", "World 1 transition verified for pid=%d", p->pid);
                 return;
             }
             if (cause != 4) proc_exit(p, -EFAULT);
         } else if (frame[16] - (base + PROC_WORLD1_VECTOR_SIZE) >= APP_IRAM_SIZE - PROC_WORLD1_VECTOR_SIZE) {
-            proc_exit(p, -EFAULT);
+            /* A pending IRQ may arrive before the generated resume jump executes. */
+            if (cause != 4 || !p->world_resume_valid || frame[16] != base + PROC_WORLD1_RESUME_OFFSET)
+                proc_exit(p, -EFAULT);
         }
     }
     if (cause == 4) {

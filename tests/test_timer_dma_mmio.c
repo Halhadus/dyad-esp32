@@ -160,12 +160,16 @@ static void test_wcl_readback(void)
     assert(!wcl_address_readback(0x4038ff24, 0x0038ff20, true));
     assert(!wcl_address_readback(0x4038ff24, 0, true));
     assert(!wcl_address_readback(0x42000000, 0x02000000, true));
+    assert(!wcl_address_readback(0x40390581, 0x40390580, true));
+    assert(!wcl_address_readback(0x40390581, 0x00390580, true));
     puts("[PASS] World 1 IRAM readback accepts only the v0.2 address encoding");
 }
 
 int main(void)
 {
     test_wcl_readback();
+    assert(wcl_direct_jump(0x403903f4, 0x40390581) == 0x006246u);
+    assert(wcl_direct_jump(0x403903c0, 0x4038f980) == 0xfd6f06u);
     test_timer();
     test_dma_copy_teardown();
     test_dma();

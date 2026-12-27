@@ -5,7 +5,8 @@ MEMORY
 {
     iram0_seg (RX)  : org = 0x40378000, len = 0x018000
     dram0_seg (RW)  : org = 0x3fcb0000, len = 0x030000
-    rtc_seg   (RWX) : org = 0x50000000, len = 0x001fc0
+    /* Leave the first aligned word for the WCL data-bus handshake. */
+    rtc_seg   (RWX) : org = 0x50000010, len = 0x001fb0
     irom_seg  (RX)  : org = 0x42a00020, len = 0x0bffe0
     drom_seg  (R)   : org = 0x3cb00020, len = 0x0bffe0
 }

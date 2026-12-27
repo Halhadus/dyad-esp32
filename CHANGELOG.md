@@ -3,6 +3,10 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [0.9.006] - 2026-12-27
+
+- Complete the World 1 data-bus handshake before accessing kernel memory on exception entry.
+
 ## [0.9.005] - 2026-12-27
 
 - Validate the World 1 gate readback encoding observed on ESP32-S3 v0.2 and verify a trusted transition before entering protected ELF code.

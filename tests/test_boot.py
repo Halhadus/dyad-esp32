@@ -23,7 +23,13 @@ def check_arch():
     for src in (entry, vectors):
         for after in src.split('wsr.windowbase')[1:]:
             assert after.splitlines()[1].strip() == 'rsync'
-    print('[PASS] S3 vector offsets, window synchronization and trap frame')
+    gate = vectors.split('_protected_gate:\n', 1)[1].split('.global _world1_probe_instruction', 1)[0]
+    assert re.search(r'\.rept WCL_MESSAGE_LAST\s+addi\s+a2, a2, 1\s+s32i\s+a2, a0, 0', gate)
+    assert all(re.fullmatch(r'\s+(?:l32i\s+a2, a0, 0|s32i\s+a2, a0, 0)', line)
+               for line in gate.splitlines() if re.search(r'\b[ls]32[ir]\b', line))
+    assert re.search(r'l32i\s+a2, a0, 0\s+memw\s+rsr.excsave5', gate)
+    assert 'j       _vec_user_exc' in gate
+    print('[PASS] S3 vector offsets, trap frame and World 1 entry handshake')
 
 def host_loader():
     # Substitute register/ROM access only in a temporary host translation unit.

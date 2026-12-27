@@ -87,6 +87,12 @@ XIP_TEXT int arch_pms_init(void)
 #define PMS_IRAM_W1 (PMS_BASE + 0xdcu)
 #define PMS_PIF_W1 (PMS_BASE + 0x138u)
 #define PMS_RTC_W1 (PMS_BASE + 0x14cu)
+#define PMS_RTC_SLOW_SPLIT (PMS_BASE + 0x150u)
+#define PMS_RTC_SLOW (PMS_BASE + 0x154u)
+#define PMS_RTC_SLOW_ALIAS (PMS_BASE + 0x15cu)
+#define PMS_RTC_SPLIT_W1_MASK (0x7ffu << 11)
+#define PMS_RTC_SPLIT_ONE_WORD (1u << 11)
+#define PMS_RTC_W1_MASK (0x3fu << 6)
 #define PMS_VEC_MASK (PMS_BASE + 0x1bcu)
 #define PMS_VEC_W0 (PMS_BASE + 0x1c0u)
 #define PMS_VEC_W1 (PMS_BASE + 0x1c4u)
@@ -134,7 +140,9 @@ XIP_TEXT int arch_world_init(void)
         PMS_I_D_SPLIT, PMS_IRAM_SPLIT0, PMS_IRAM_SPLIT1, PMS_DRAM_SPLIT0, PMS_DRAM_SPLIT1,
         PMS_IRAM_W1, PMS_DRAM_WORLD, PMS_PIF_W1, PMS_PIF_W1 + 4, PMS_PIF_W1 + 8, PMS_PIF_W1 + 12,
         PMS_RTC_W1, PMS_FLASH_ATTR0, PMS_FLASH_ATTR0 + 4, PMS_FLASH_ATTR0 + 8, PMS_FLASH_ATTR0 + 12,
-        PMS_VEC_MASK, PMS_VEC_W0, PMS_VEC_W1, WCL_BASE, WCL_MESSAGE_ADDR, WCL_MESSAGE_MAX, WCL_ENTRY_CHECK,
+        PMS_VEC_MASK, PMS_VEC_W0, PMS_VEC_W1, WCL_BASE, WCL_MESSAGE_ADDR, WCL_MESSAGE_MAX,
+        PMS_RTC_SLOW_SPLIT, PMS_RTC_SLOW, PMS_RTC_SLOW_ALIAS,
+        WCL_ENTRY_CHECK,
     };
     uint32_t before[ARRAY_SIZE(regs)];
     for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) before[i] = REG_READ(regs[i]);
@@ -148,7 +156,12 @@ XIP_TEXT int arch_world_init(void)
         (before[12] & ~(7u << 3)) | BIT(6), (before[13] & ~(7u << 3)) | BIT(6),
         (before[14] & ~(7u << 3)) | BIT(6), (before[15] & ~(7u << 3)) | BIT(6),
         0, ((uintptr_t)_vector_base >> 10) | (3u << 22), APP_IRAM >> 10,
-        (uintptr_t)_protected_gate, 0x50001fc0u, 6, BIT(1),
+        (uintptr_t)_protected_gate, WCL_MESSAGE_WORD, WCL_MESSAGE_LAST,
+        /* Only the mailbox word needs RTC slow data access in World 1. */
+        (before[22] & ~PMS_RTC_SPLIT_W1_MASK) | PMS_RTC_SPLIT_ONE_WORD,
+        (before[23] & ~PMS_RTC_W1_MASK) | ((PMS_READ | PMS_WRITE) << 6),
+        before[24] & ~PMS_RTC_W1_MASK,
+        BIT(1),
     };
     STATIC_ASSERT(ARRAY_SIZE(regs) == ARRAY_SIZE(values), "World 1 register settings");
     STATIC_ASSERT(ARRAY_SIZE(regs) <= 32, "World 1 mismatch mask");
@@ -211,7 +224,7 @@ void arch_world_vectors(unsigned arena)
             vectors[entries[i] / 4u] = 0x00000006u; /* self-loop fallback */
             continue;
         }
-        vectors[entries[i] / 4u] = (((uint32_t)delta & 0x3ffffu) << 6) | 6u;
+        vectors[entries[i] / 4u] = wcl_direct_jump(base + entries[i], gate);
     }
     vectors[PROC_WORLD1_PROBE_OFFSET / 4] = *_world1_probe_instruction;
     __asm__ volatile("memw; isync" ::: "memory");
@@ -242,10 +255,11 @@ void arch_world_prepare(struct proc_frame *frame)
     if (!(frame->word[17] & BIT(5))) return;
     struct thread *t = current_thread();
     if (!t || !t->proc || !t->proc->protected) return;
-    if (!world_ready || cpu_id() != 0) proc_exit(t->proc, -EIO);
-    unsigned arena = t->proc->arena;
+    struct proc *p = t->proc;
+    if (!world_ready || cpu_id() != 0) proc_exit(p, -EIO);
+    unsigned arena = p->arena;
     if (world_arena != arena) {
-        uintptr_t ibase = (uintptr_t)t->proc->image_base;
+        uintptr_t ibase = (uintptr_t)p->image_base;
         uintptr_t dbase = (uintptr_t)proc_protected_data(arena);
         const uint32_t regs[] = { PMS_IRAM_SPLIT0, PMS_IRAM_SPLIT1,
                                   PMS_DRAM_SPLIT0, PMS_DRAM_SPLIT1, PMS_VEC_W1 };
@@ -259,27 +273,43 @@ void arch_world_prepare(struct proc_frame *frame)
         for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) {
             if (REG_READ(regs[i]) == values[i]) continue;
             world_ready = false;
-            proc_exit(t->proc, -EIO);
+            proc_exit(p, -EIO);
         }
         world_arena = arena;
     }
     uint32_t pc = frame->word[16];
-    uintptr_t code = (uintptr_t)t->proc->image_base + PROC_WORLD1_VECTOR_SIZE;
-    if (!t->proc->world_started) {
-        if (pc != (uintptr_t)t->proc->image_base + PROC_WORLD1_PROBE_OFFSET)
-            proc_exit(t->proc, -EFAULT);
-    } else if (pc - code >= APP_IRAM_SIZE - PROC_WORLD1_VECTOR_SIZE) {
-        proc_exit(t->proc, -EFAULT);
+    uintptr_t base = (uintptr_t)p->image_base;
+    uintptr_t code = base + PROC_WORLD1_VECTOR_SIZE;
+    uintptr_t resume = base + PROC_WORLD1_RESUME_OFFSET;
+    if (!p->world_started) {
+        if (pc != base + PROC_WORLD1_PROBE_OFFSET) proc_exit(p, -EFAULT);
+    } else if (pc - code >= APP_IRAM_SIZE - PROC_WORLD1_VECTOR_SIZE &&
+               (pc != resume || !p->world_resume_valid)) {
+        proc_exit(p, -EFAULT);
     }
+
+    /* On v0.2, use a word-aligned WCL target for unaligned return PCs.
+       The kernel-owned jump preserves every register in the user frame. */
+    uint32_t trigger_pc = pc;
+    if (world_rev_02 && (pc & 3u)) {
+        *(volatile uint32_t *)resume = wcl_direct_jump(resume, pc);
+        p->world_resume_valid = true;
+        trigger_pc = resume;
+        __asm__ volatile("memw; isync" ::: "memory");
+    }
+
     REG_WRITE(WCL_PREPARE, BIT(1));
-    REG_WRITE(WCL_TRIGGER, pc);
+    REG_WRITE(WCL_TRIGGER, trigger_pc);
     memw();
     uint32_t trigger = REG_READ(WCL_TRIGGER);
-    if (!wcl_address_readback(pc, trigger, world_rev_02)) {
+    if (!wcl_address_readback(trigger_pc, trigger, world_rev_02)) {
         REG_WRITE(WCL_CANCEL, 1);
         memw();
-        proc_exit(t->proc, -EIO);
+        klog_warn("pms", "World 1 pid=%d return=0x%x trigger=0x%x read=0x%x",
+                  p->pid, (unsigned)pc, (unsigned)trigger_pc, (unsigned)trigger);
+        proc_exit(p, -EIO);
     }
+    frame->word[16] = trigger_pc;
     REG_WRITE(WCL_UPDATE, 1);
     __asm__ volatile("memw; isync" ::: "memory");
 }

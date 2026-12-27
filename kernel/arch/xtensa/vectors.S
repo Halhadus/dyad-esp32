@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "wcl.h"
     .section .vectors, "ax"
     .balign 1024
     .global _vector_base
@@ -287,6 +288,22 @@ arch_resume_user:
     .type _protected_gate, @function
     .align 4
 _protected_gate:
+    /* WCL has switched instruction fetch. Drain the World 1 write buffer
+       before reading kernel literals or touching the kernel stack. */
+    wsr.excsave4 a0
+    wsr.excsave5 a2
+    movi    a0, (WCL_MESSAGE_WORD >> 28)
+    slli    a0, a0, 28
+    movi    a2, 0
+    s32i    a2, a0, 0
+    .rept WCL_MESSAGE_LAST
+    addi    a2, a2, 1
+    s32i    a2, a0, 0
+    .endr
+    l32i    a2, a0, 0
+    memw
+    rsr.excsave5 a2
+    rsr.excsave4 a0
     j       _vec_user_exc
 
     .align 4
