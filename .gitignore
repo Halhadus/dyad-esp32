@@ -20,6 +20,7 @@
 /tests/test_subsystems
 /tests/test_console_uio
 /tests/test_comm_mmio
+/tests/test_timer_dma_mmio
 /tests/test_coproc_lazy
 /tests/test_coproc_eager
 /tests/test_kernel_subsystems

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-import argparse, struct, sys, time
+import argparse, errno, struct, sys, time
 
 HOST_MAGIC0 = 0xA5
 HOST_MAGIC1 = 0x5A
@@ -51,6 +51,18 @@ def read_exact(ser, count):
         data.extend(chunk)
     return bytes(data)
 
+class DeviceError(RuntimeError):
+    def __init__(self, cmd, status):
+        self.status = status
+        if cmd == HC_EXEC_PROTECTED and status == -errno.EOPNOTSUPP:
+            message = "protected execution is unavailable on the device"
+        elif cmd == HC_WAITPID and status == -errno.ECHILD:
+            message = "no waitable process with that PID"
+        else:
+            message = f"device rejected command {cmd:#x}: {status}"
+        super().__init__(message)
+
+
 def xfer(ser, cmd: int, payload: bytes = b""):
     packet = frame(cmd, payload)
     if ser.write(packet) != len(packet): raise IOError("short host write")
@@ -71,7 +83,7 @@ def xfer(ser, cmd: int, payload: bytes = b""):
     if got != crc16_ccitt(hdr + data): raise RuntimeError("CRC mismatch")
     if flags & 0x40:
         error = struct.unpack("<i", data)[0] if len(data) == 4 else "unknown"
-        raise RuntimeError(f"device rejected command {cmd:#x}: {error}")
+        raise DeviceError(cmd, error)
     return rcmd, flags, data
 
 def upload(ser, source, remote):
@@ -228,4 +240,7 @@ def main():
             print(f"rm {a.path} err={bool(fl & 0x40)}")
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (DeviceError, OSError) as exc:
+        sys.exit(f"dyadctl: {exc}")

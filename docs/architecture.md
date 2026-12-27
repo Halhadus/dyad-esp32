@@ -1,6 +1,6 @@
 # Architecture
 
-Dyad 0.9.0 is a standalone dual-core SMP kernel targeting the ESP32-S3 (Xtensa LX7). For exact flash/SRAM ranges see [Memory Map](reference/memory-map.md); for hardware MMIO vs. software layer separation see [Drivers & Kernel Layers](reference/drivers.md).
+Dyad is a standalone dual-core SMP kernel targeting the ESP32-S3 (Xtensa LX7). For exact flash/SRAM ranges see [Memory Map](reference/memory-map.md); for hardware MMIO vs. software layer separation see [Drivers & Kernel Layers](reference/drivers.md).
 
 ## Boot Flow
 

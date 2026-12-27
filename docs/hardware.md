@@ -1,6 +1,6 @@
 # Hardware Support
 
-Dyad 0.9.0 targets the ESP32-S3 SoC (specifically ESP32-S3FH4R2: dual-core LX7, 4 MiB Quad Flash, 2 MiB Quad PSRAM). See [Drivers & Kernel Layers](reference/drivers.md) for the separation between direct MMIO drivers and stateful policy/ABI layers.
+Dyad targets the ESP32-S3 SoC (specifically ESP32-S3FH4R2: dual-core LX7, 4 MiB Quad Flash, 2 MiB Quad PSRAM). See [Drivers & Kernel Layers](reference/drivers.md) for the separation between direct MMIO drivers and stateful policy/ABI layers.
 
 ## Core & Memory
 

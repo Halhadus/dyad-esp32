@@ -646,7 +646,8 @@ int gdma_periph_wait(int ch, bool wait_rx, bool wait_tx)
         }
         memw();
         bool rxd = !wait_rx || rx_irq_done || ((ir & BIT(1)) && !(in_descs[ch][0].ctrl & GDMA_DESC_OWNER));
-        bool txd = !wait_tx || tx_irq_done || ((oraw & BIT(3)) && !(out_descs[ch][0].ctrl & GDMA_DESC_OWNER));
+        /* OUT_TOTAL_EOF confirms the entire TX chain reached the peripheral. */
+        bool txd = !wait_tx || tx_irq_done || (oraw & BIT(3));
         if (rxd && txd) break;
     }
     if (!spins) {
@@ -889,7 +890,9 @@ int gdma_async_step(void)
                 async_q[idx].state = GDMA_REQ_RUNNING_HW;
                 spin_unlock_irqrestore(&gdma_lock, f);
                 bool ext = is_ext_psram(dst, len) || is_ext_psram(src, len);
+#ifndef HOST_TEST
                 ktime_t t0 = ktime_get_us();
+#endif
                 pm_runtime_get(DYAD_PM_GDMA);
                 accel_mark_busy(ACCEL_GDMA);
 #ifndef HOST_TEST
@@ -910,8 +913,8 @@ int gdma_async_step(void)
 #endif
                 accel_mark_idle(ACCEL_GDMA);
                 pm_runtime_put(DYAD_PM_GDMA);
-                ktime_t dt = ktime_get_us() - t0;
 #ifndef HOST_TEST
+                ktime_t dt = ktime_get_us() - t0;
                 extern void (*g_prof_wq_hook)(int hist_id, uint32_t us);
                 if (g_prof_wq_hook && dt >= 0) g_prof_wq_hook(3, (uint32_t)dt);
 #endif

@@ -18,6 +18,36 @@ static int has_sub(const char *hay, const char *ndl)
     return 0;
 }
 
+static int read_gdma_stats(uint32_t *timeouts, uint32_t *errors, uint32_t *sram, uint32_t *psram)
+{
+    char buf[512] = {0};
+    int fd = dyad_open("/dev/gdma", DYAD_O_RDONLY, 0);
+    if (fd < 0) return 0;
+    long n = dyad_read(fd, buf, sizeof(buf) - 1);
+    dyad_close(fd);
+    if (n <= 0) return 0;
+
+    const char *keys[] = { " timeouts=", " errors=" };
+    uint32_t *values[] = { timeouts, errors };
+    for (unsigned i = 0; i < 2; i++) {
+        const char *p = buf;
+        for (; *p; p++) {
+            const char *key = keys[i];
+            const char *q = p;
+            while (*key && *q == *key) { q++; key++; }
+            if (*key) continue;
+            if (*q < '0' || *q > '9') return 0;
+            *values[i] = 0;
+            while (*q >= '0' && *q <= '9') *values[i] = *values[i] * 10u + (uint32_t)(*q++ - '0');
+            break;
+        }
+        if (!*p) return 0;
+    }
+    *sram = has_sub(buf, "sram_ready=1");
+    *psram = has_sub(buf, "psram_ready=1");
+    return 1;
+}
+
 static char *put_s(char *p, const char *end, const char *s)
 {
     while (*s && p < end) *p++ = *s++;
@@ -52,6 +82,8 @@ int main(void)
     struct dyad_sysinfo si = {0};
     struct dyad_meminfo mi = {0};
     int ok;
+    uint32_t timeouts_before = 0, errors_before = 0, sram_ok = 0, psram_ok = 0;
+    int have_gdma_before = read_gdma_stats(&timeouts_before, &errors_before, &sram_ok, &psram_ok);
 
     ok = (dyad_sysinfo(&si) == 0 && dyad_meminfo(&mi) == 0);
     log_kv("sys", ok, "cpus", si.cpus, "procs", si.nprocs);
@@ -208,14 +240,14 @@ int main(void)
     log_kv("rng", ok, "cyc", dyad_ccount() - t0, "fail", rst.health_fail);
     if (!ok) fails++;
 
-    fd = dyad_open("/dev/gdma", DYAD_O_RDONLY, 0);
-    char gdma_buf[512] = {0};
-    long gbn = (fd >= 0) ? dyad_read(fd, gdma_buf, sizeof(gdma_buf) - 1) : -1;
-    if (fd >= 0) dyad_close(fd);
-    uint32_t sram_ok = (gbn > 0 && has_sub(gdma_buf, "sram_ready=1")) ? 1u : 0u;
-    uint32_t psram_ok = (gbn > 0 && has_sub(gdma_buf, "psram_ready=1")) ? 1u : 0u;
-    ok = (gbn > 0 && has_sub(gdma_buf, "timeouts=0") && sram_ok);
+    uint32_t timeouts = 0, errors = 0;
+    int have_gdma_after = read_gdma_stats(&timeouts, &errors, &sram_ok, &psram_ok);
+    ok = have_gdma_before && have_gdma_after && sram_ok &&
+         timeouts == timeouts_before && errors == errors_before;
     log_kv("gdma", ok, "sram", sram_ok, "psram", psram_ok);
+    if (have_gdma_before && have_gdma_after)
+        log_kv("gdma_delta", timeouts == timeouts_before && errors == errors_before,
+               "timeouts", timeouts - timeouts_before, "errors", errors - errors_before);
     if (!ok) fails++;
 
     fd = dyad_open("/dev/timer", DYAD_O_RDONLY, 0);

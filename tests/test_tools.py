@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import struct, sys, io
+import errno, struct, sys, io
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import dyadctl
@@ -32,7 +32,17 @@ def test_xfer():
             pass
         else:
             raise AssertionError("invalid response accepted")
-    print("[PASS] fragmented response, command/error/timeout validation")
+    for cmd, status, message in (
+        (dyadctl.HC_EXEC_PROTECTED, -errno.EOPNOTSUPP, "protected execution is unavailable"),
+        (dyadctl.HC_WAITPID, -errno.ECHILD, "no waitable process"),
+    ):
+        try:
+            dyadctl.xfer(Serial(reply(cmd, 0xc0, struct.pack("<i", status))), cmd)
+        except dyadctl.DeviceError as error:
+            assert error.status == status and message in str(error)
+        else:
+            raise AssertionError("device error was accepted")
+    print("[PASS] fragmented responses, device errors and timeouts")
 
 def test_upload_close_error():
     from unittest.mock import patch

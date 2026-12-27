@@ -1,0 +1,127 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include <assert.h>
+#include <stdio.h>
+#include <dyad/kernel.h>
+#include "../kernel/arch/xtensa/regs.h"
+
+static uint32_t registers[0xd0000 / sizeof(uint32_t)];
+static unsigned pm_refs[32];
+static unsigned capture_reads, prescale_resets;
+static bool capture_stuck;
+
+static uint32_t *reg(uint32_t addr)
+{
+    assert(addr >= 0x60000000 && addr < 0x600d0000 && !(addr & 3));
+    return &registers[(addr - 0x60000000) / 4];
+}
+
+static uint32_t read_reg(uint32_t addr)
+{
+    if (addr == TIMG_T_UPDATE_REG(1, 1) && *reg(addr) && !capture_stuck && ++capture_reads == 2) {
+        *reg(TIMG_T_LO_REG(1, 1)) = 0x89abcdef;
+        *reg(TIMG_T_HI_REG(1, 1)) = 0xfff54321;
+        *reg(addr) = 0;
+    }
+    return *reg(addr);
+}
+
+static void write_reg(uint32_t addr, uint32_t value)
+{
+    if (addr == TIMG_T_UPDATE_REG(1, 1)) {
+        assert(value == BIT(31));
+        capture_reads = 0;
+    } else if (addr == TIMG_T_CONFIG_REG(1, 1) && (value & BIT(12))) {
+        assert(!(value & (BIT(31) | BIT(10))));
+        prescale_resets++;
+        value &= ~BIT(12);
+    } else if (addr == TIMG_INT_CLR_REG(1)) {
+        *reg(TIMG_INT_RAW_REG(1)) &= ~value;
+    } else if (addr == GDMA_OUT_INT_CLR(0)) {
+        *reg(GDMA_OUT_INT_RAW(0)) &= ~value;
+    }
+    *reg(addr) = value;
+}
+
+#undef REG_READ
+#undef REG_WRITE
+#undef REG_SET_BIT
+#undef REG_CLR_BIT
+#define REG_READ(addr) read_reg(addr)
+#define REG_WRITE(addr, val) write_reg(addr, val)
+#define REG_SET_BIT(addr, bits) write_reg(addr, read_reg(addr) | (bits))
+#define REG_CLR_BIT(addr, bits) write_reg(addr, read_reg(addr) & ~(bits))
+#include "../kernel/drivers/gptimer.c"
+#include "../kernel/drivers/gdma.c"
+
+uint32_t arch_irq_save(void) { return 0; }
+void arch_irq_restore(uint32_t state) { (void)state; }
+void arch_cpu_relax(void) {}
+uint32_t arch_xchg32(volatile uint32_t *p, uint32_t v) { return __sync_lock_test_and_set(p, v); }
+int pm_runtime_get(unsigned id) { pm_refs[id]++; return 0; }
+void pm_runtime_put(unsigned id) { assert(pm_refs[id] > 0); pm_refs[id]--; }
+void comp_reinit(struct completion *c) { c->done = 0; }
+void comp_complete_all(struct completion *c) { c->done = 1; }
+int comp_wait_timeout(struct completion *c, ktime_t t) { return c->done ? 0 : -ETIMEDOUT; }
+void *psram_base(void) { return NULL; }
+size_t psram_size(void) { return 0; }
+void cache_sync_range(void *addr, size_t n, int flags) {}
+void trace_record_event(uint16_t type, uint8_t subsys, uint32_t arg0, uint32_t arg1) {}
+
+static void test_timer(void)
+{
+    void *timer = (void *)(uintptr_t)3;
+    struct dyad_gptimer_cfg cfg = { .divider = 80, .enable = 1, .count_up = 1, .alarm_en = 1, .alarm_val = 200 };
+    struct dyad_gptimer_val val;
+    uint32_t timeout = 1;
+    *reg(TIMG_INT_ENA_REG(1)) = BIT(0);
+    for (unsigned round = 0; round < 3; round++) {
+        cfg.enable = 1;
+        assert(gpt_ioctl(timer, NULL, DYAD_GPT_SET_CFG, &cfg) == 0);
+        assert(pm_refs[DYAD_PM_TG1] == 1);
+        assert(read_reg(TIMG_INT_ENA_REG(1)) == (BIT(0) | BIT(1)));
+        assert(gpt_ioctl(timer, NULL, DYAD_GPT_WAIT, &timeout) == -ETIMEDOUT);
+        assert(gpt_ioctl(timer, NULL, DYAD_GPT_GET_VAL, &val) == 0);
+        assert(capture_reads == 2 && val.count == 0x35432189abcdefULL && !val.alarm_fired);
+        *reg(TIMG_INT_RAW_REG(1)) = BIT(0) | BIT(1);
+        gpt3_isr(NULL);
+        assert(read_reg(TIMG_INT_RAW_REG(1)) == BIT(0));
+        assert(gpt_ioctl(timer, NULL, DYAD_GPT_WAIT, &timeout) == 0);
+        assert(gpt_ioctl(timer, NULL, DYAD_GPT_GET_VAL, &val) == 0 && val.alarm_fired);
+        cfg.enable = 0;
+        cfg.alarm_en = 0;
+        assert(gpt_ioctl(timer, NULL, DYAD_GPT_SET_CFG, &cfg) == 0);
+        assert(pm_refs[DYAD_PM_TG1] == 0 && read_reg(TIMG_INT_ENA_REG(1)) == BIT(0));
+        cfg.alarm_en = 1;
+    }
+    assert(prescale_resets == 6);
+    capture_stuck = true;
+    assert(gpt_ioctl(timer, NULL, DYAD_GPT_GET_VAL, &val) == -ETIMEDOUT);
+    assert(pm_refs[DYAD_PM_TG1] == 0);
+    puts("[PASS] GPTimer repeated configuration, synchronized capture, and alarm handling");
+}
+
+static void test_dma(void)
+{
+    ch_rx_peri[0] = -1;
+    ch_tx_peri[0] = GDMA_PERI_SHA;
+    out_descs[0][0].ctrl = GDMA_DESC_OWNER;
+    pm_held_mask = BIT(0);
+    pm_refs[DYAD_PM_GDMA] = 1;
+    *reg(GDMA_OUT_INT_RAW(0)) = BIT(3);
+    assert(gdma_periph_wait(0, false, true) == 0);
+    assert(read_reg(GDMA_OUT_INT_RAW(0)) == 0 && pm_refs[DYAD_PM_GDMA] == 0);
+
+    *reg(GDMA_OUT_INT_RAW(0)) = BIT(3) | BIT(2);
+    assert(gdma_periph_wait(0, false, true) == -EIO);
+    *reg(GDMA_OUT_INT_RAW(0)) = BIT(0);
+    assert(gdma_periph_wait(0, false, true) == -ETIMEDOUT);
+    assert(gdma_errors == 1 && gdma_timeouts == 1);
+    puts("[PASS] GDMA polling observes whole-chain TX completion and rejects errors");
+}
+
+int main(void)
+{
+    test_timer();
+    test_dma();
+    return 0;
+}

@@ -63,7 +63,7 @@ arch/xtensa/pms.o arch/xtensa/dsp.o arch/xtensa/debug.o \
 lib/string.o lib/printf.o mm/heap.o mm/slab.o mm/region.o \
 sched/kobj.o sched/elf.o sched/checkpoint.o \
 core/runtime_pm.o \
-drivers/button.o drivers/gptimer.o \
+drivers/button.o \
 drivers/gpio.o drivers/gpio_adv.o \
 drivers/led.o: CFLAGS += -mno-longcalls
 

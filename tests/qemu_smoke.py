@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
+import errno
 from contextlib import ExitStack
 import io
 import os
@@ -120,8 +121,8 @@ def main():
             if args.expect_world1_unavailable:
                 try:
                     dyadctl.xfer(wire, dyadctl.HC_EXEC_PROTECTED, b"/bin/protected-hello.elf")
-                except RuntimeError as error:
-                    assert str(error).endswith(": -95"), error
+                except dyadctl.DeviceError as error:
+                    assert error.status == -errno.EOPNOTSUPP, error
                 else:
                     raise AssertionError("World 1 application started without confirmed protection")
                 print("[PASS] World 1 launch fails closed on missing hardware registers")
@@ -141,8 +142,8 @@ def main():
                 dyadctl.upload(wire, io.BytesIO(unlisted), "/bin/unlisted.elf")
                 try:
                     spawn(wire, b"/bin/unlisted.elf")
-                except RuntimeError as error:
-                    assert str(error).endswith(": -13"), error
+                except dyadctl.DeviceError as error:
+                    assert error.status == -errno.EACCES, error
                 else:
                     raise AssertionError("unlisted ELF was accepted")
                 print("[PASS] authenticated ELF allowlist rejects modified executable")

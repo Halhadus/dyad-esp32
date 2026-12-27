@@ -10,7 +10,8 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
 import dyadctl
 
 
@@ -70,6 +71,7 @@ class SerialPipe:
         self.drain(0.05)
         self.write((cmd + "\r\n").encode("ascii"))
         buf = bytearray()
+        expected = [s.encode("ascii") for s in expect_substrs]
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             r, _, _ = select.select([self.proc.stdout], [], [], 0.1)
@@ -82,7 +84,8 @@ class SerialPipe:
             self.received.extend(chunk)
             # Wait until a newline (echo finished) precedes the final dyad prompt.
             nl = buf.find(b"\n")
-            if nl >= 0 and b"dyad:" in buf[nl:] and buf.rstrip().endswith(b">"):
+            if (nl >= 0 and b"dyad:" in buf[nl:] and buf.rstrip().endswith(b">")
+                    and all(marker in buf for marker in expected)):
                 break
         text = buf.decode("ascii", errors="replace")
         for s in expect_substrs:
@@ -128,9 +131,8 @@ def main():
     parser.add_argument("--hardware-bench", action="store_true",
                         help="Require UART and TWAI loopback in the hardware benchmark")
     args = parser.parse_args()
-    root = Path(__file__).resolve().parents[1]
-    fixture = root / "build/apps/proc_exit_probe.elf"
-    subprocess.run(["make", "-s", "-C", str(root / "sdk"), "../build/apps/proc_exit_probe.elf"], check=True)
+    fixture = ROOT / "build/apps/proc_exit_probe.elf"
+    subprocess.run(["make", "-s", "-C", str(ROOT / "sdk"), "../build/apps/proc_exit_probe.elf"], check=True)
     cmd = [args.qemu, "-M", "esp32s3", "-drive", f"file={args.flash},if=mtd,format=raw",
            "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none"]
     if args.psram_mib:
@@ -143,7 +145,8 @@ def main():
 
             # Interactive terminal checks
             wire.send_cmd("help", ["sys:", "fs:", "run:", "hw:"])
-            wire.send_cmd("uname", ["dyad 0.9.0", "cpus=2"])
+            version = (ROOT / "VERSION").read_text().strip()
+            wire.send_cmd("uname", [f"dyad {version}", "cpus=2"])
             wire.send_cmd("crash", ["no crash dump"])
             wire.send_cmd("cat /proc/last_panic", ["no crash dump"])
             wire.send_cmd("ls /proc", ["version", "meminfo", "heap", "slab", "ps", "log", "trace", "irqs", "dma", "accel", "rgroups", "zones", "ipc", "blk", "mounts"])
@@ -221,7 +224,11 @@ def main():
             wire.send_cmd("efuse", ["mac=", "secure_boot="])
             wire.send_cmd("btn", ["pressed="])
             wire.send_cmd("temp", ["temp="])
+            gdma_before = re.findall(r"timeouts=\d+ errors=\d+", wire.send_cmd("dma"))
+            assert len(gdma_before) == 1, gdma_before
             wire.send_cmd("exec /bin/hello.elf", ["exited status=2"], timeout=8.0)
+            gdma_after = re.findall(r"timeouts=\d+ errors=\d+", wire.send_cmd("dma"))
+            assert gdma_after == gdma_before, (gdma_before, gdma_after)
             output = wire.send_cmd("exec /bin/smp_bench.elf bg", ["pid="])
             pid = int(re.search(r"pid=(\d+)", output).group(1))
             deadline = time.monotonic() + 15
@@ -236,8 +243,13 @@ def main():
                 raise TimeoutError("SMP benchmark did not exit")
             wire.send_cmd("bench core", ["PASS bench_done", "exited status=0"], timeout=12.0)
             test_process_exit(wire, fixture)
+            hardware_expected = ["PASS gptimers mask=15"]
             if args.hardware_bench:
-                wire.send_cmd("bench hw", ["PASS bench_hw_done", "exited status=0"], timeout=12.0)
+                hardware_expected += ["PASS bench_hw_done", "exited status=0"]
+            for _ in range(3):
+                wire.send_cmd("bench hw", hardware_expected, timeout=12.0)
+
+            print("[PASS] all four GPTimers in three consecutive hardware benchmark runs")
 
             # Verify binary dyadctl framing still coexists on the exact same serial port
             assert dyadctl.xfer(wire, dyadctl.HC_PING)[2] == b"PONG"

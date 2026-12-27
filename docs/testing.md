@@ -23,6 +23,7 @@ Covered suites:
 - `test_elf` — ELF32 loader validation, entry, bounds, overflow, zero filling
 - `test_subsystems` — dynamic pin ownership, 24 PM clock domains, RNG RCT/APT health checks, 168 unique UAPI ioctl codes, `/etc/autostart` line parser, RTC crash dump CRC32
 - `test_console_uio` — console gating for UART0/USB, raw/binary modes, ring buffer
+- `test_timer_dma_mmio` — repeated GPTimer configuration, capture and alarms, plus peripheral GDMA TX completion and error polling.
 - `test_coproc_lazy` / `test_coproc_eager` — CP0/CP3 coprocessor ownership and context transfer
 - `test_boot.py` — `stage0` host model (single kernel, checksum, SBv2 trust/signature/digest, MMU page count `0x0d`), vector table checks, signing size bounds
 - `test_tools.py` — `dyadctl` framing/CRC16, fragmented responses, PKCS#8/OpenSSH RSA-3072 key loading, ELF32-Xtensa validation of all 14 built apps (`0 SKIP`)
@@ -62,7 +63,7 @@ python3 tests/qemu_shell_test.py build/flash.bin --qemu qemu-system-xtensa
   - World 1 launch fails closed on missing PMS hardware registers (`-ENODEV`)
   - Boot GDMA internal SRAM copy self-test (`m2m_trig=9`, `irq_ch=10`)
   - AES-256 ECB, AES-128 CBC/CTR/GCM, SHA-1/384/512/512-256, and RSA MUL vectors
-  - PIE/SIMD + FPU, RNG, radio ABI, dynamic pin guard, UART1 loopback, RMT, MCPWM, I2S, TWAI, SDMMC, LCD_CAM, I2C, and RTC checks
+  - PIE/SIMD + FPU, RNG, radio ABI, dynamic pin guard, RMT, MCPWM, I2S, TWAI, SDMMC, LCD_CAM, I2C, and RTC checks
   - Unused peripheral clocks gated off via runtime PM, including `DYAD_TWAI_CFG` teardown
   - Runtime PM suspend/resume, active leases, policy overrides, and CPU governors
   - Fixed-address user stack, separate trap stack, local checkpoint save/restore (`checkpoint_probe.elf`), and SMP threads (`smp_bench.elf`)
@@ -71,7 +72,13 @@ python3 tests/qemu_shell_test.py build/flash.bin --qemu qemu-system-xtensa
   - Timer preemption between two CPU-bound ELF processes pinned to Core 0
   - Zero IRAM ISR warnings (`ledc_isr`, `pcnt_isr`, `lcd_cam_isr`, `rmt_isr`, `twai_isr`, `uio_isr` placed in `.iram1.text`) and zero UART FIFO underflow warnings
 
+### Physical ESP32-S3FH4R2 Checks
+
+- Boot and software reboot with Secure Boot V2 and flash encryption enabled. Both cores and 2 MiB Quad PSRAM came online.
+- GDMA boot copies passed for SRAM and Quad PSRAM, including PSRAM-to-PSRAM. UART1/2 loopback and TWAI self-reception passed.
+- Repeat-run GPTimer and peripheral GDMA fixes have emulator and host coverage. Board confirmation is pending. World 1 stayed unavailable on the board.
+
 ### Known QEMU Notes
 
-- On `qemu-system-xtensa` `esp_develop_9.2.2_20260417`, passing `-m 2M`/`4M`/`8M` causes `esp_rom_spiflash_read()` to return corrupted flash bytes during `stage0` verification. Omit `-m` when booting `build/flash.bin`; QEMU boots cleanly with internal SRAM only (`psram=none`). External PSRAM is exercised on physical ESP32-S3 hardware.
+- The default image boots with internal SRAM only (`psram=none`). For external PSRAM testing, build with `CONFIG_QUAD_PSRAM=1` and `CONFIG_QEMU_PSRAM=1` and pass `-m 2M`, `-m 4M`, or `-m 8M`.
 - See [Memory Map](reference/memory-map.md) for heap region details and [Drivers & Kernel Layers](reference/drivers.md) for direct MMIO drivers vs. stateful ABI layers and physical hardware test items.

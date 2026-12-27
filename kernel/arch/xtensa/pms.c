@@ -149,9 +149,12 @@ int arch_world_init(void)
     for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) REG_WRITE(regs[i], values[i]);
     memw();
     for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) {
-        if (REG_READ(regs[i]) == values[i]) continue;
+        uint32_t actual = REG_READ(regs[i]);
+        if (actual == values[i]) continue;
         for (unsigned j = 0; j < ARRAY_SIZE(regs); j++) REG_WRITE(regs[j], before[j]);
         memw();
+        klog_warn("pms", "World 1 register 0x%x read 0x%x, expected 0x%x",
+                  (unsigned)regs[i], (unsigned)actual, (unsigned)values[i]);
         return -ENODEV;
     }
     irq_attach(0, 85, PMS_IRQ, world_violation_irq, NULL);

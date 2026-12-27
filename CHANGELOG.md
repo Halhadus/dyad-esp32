@@ -3,6 +3,13 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [0.9.001] - 2026-12-27
+
+- Fix ESP32-S3 GPTimer counter capture and reconfiguration across repeated runs.
+- Honor peripheral GDMA TX completion when polling with interrupts masked.
+- Report GDMA timeouts and errors observed during the core benchmark.
+- Identify failed World 1 register readback and show protected-execution errors in `dyadctl`.
+
 ## [0.9.0] - 2026-12-26
 
 ### Added
