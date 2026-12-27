@@ -202,7 +202,7 @@ static ssize_t sha_write(void *priv, struct vfs_file *f, const void *buf, size_t
     uint64_t old = ctx->total_lo;
     ctx->total_lo += n;
     if (ctx->total_lo < old) ctx->total_hi++;
-    if (ctx->used == 0 && CONFIG_VERIFIED_GDMA &&
+    if (!ctx->force_local && ctx->used == 0 && CONFIG_VERIFIED_GDMA &&
         accel_should_use_hw(ACCEL_SHA, n) && n >= bsz * 2u) {
         size_t dma_len = n - (n % bsz);
         if ((dma_len / bsz) > 63u) dma_len = 63u * bsz;

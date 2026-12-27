@@ -3,6 +3,11 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [0.9.002] - 2026-12-27
+
+- Release ELF arenas after process teardown while retaining exit status for `wait`.
+- Keep kernel-local SHA on the block engine so ELF loading cannot time out on peripheral DMA.
+
 ## [0.9.001] - 2026-12-27
 
 - Fix ESP32-S3 GPTimer counter capture and reconfiguration across repeated runs.

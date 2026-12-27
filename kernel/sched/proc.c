@@ -225,10 +225,18 @@ static XIP_TEXT void proc_finish_exit(struct proc *p)
         gdma_release_rgroup(p->rgroup_id);
         (void)dyad_buf_release_rgroup(p->rgroup_id);
     }
-    /* Stage 5: notify service supervisor after full teardown */
+#endif
+    /* Threads and asynchronous work are quiescent. Keep the result
+       waitable while making the fixed-address ELF arena reusable. */
+    if (p->image_base) elf_release(p->image_base);
+#ifndef HOST_TEST
     sup_report_pid_exit(p->pid, p->exit_code);
 #endif
     irq = spin_lock_irqsave(&proc_lock);
+    p->image_base = NULL;
+    p->image_size = 0;
+    p->brk_base = NULL;
+    p->user_stack = NULL;
     p->state = PROC_ZOMBIE;
     p->reaping = false;
     struct proc *parent = proc_find(p->ppid);
@@ -275,11 +283,7 @@ int proc_waitpid(int pid, int *status, int options)
         }
         if (p && p->state == PROC_ZOMBIE) {
             int got_pid = p->pid;
-            p->reaping = true;
-            spin_unlock_irqrestore(&proc_lock, irq);
             if (status) *status = p->exit_code;
-            if (p->image_base) elf_release(p->image_base);
-            irq = spin_lock_irqsave(&proc_lock);
             p->state = PROC_UNUSED;
             p->reaping = false;
             p->reap_orphan = false;
@@ -313,25 +317,15 @@ static XIP_TEXT void reap_processes(void)
         proc_finish_exit(p);
     }
 
-    for (;;) {
-        struct proc *p = NULL;
-        uint32_t irq = spin_lock_irqsave(&proc_lock);
-        for (int i = 1; i < CONFIG_MAX_PROCS; i++) {
-            if (procs[i].state == PROC_ZOMBIE && procs[i].reap_orphan && !procs[i].reaping) {
-                procs[i].reaping = true;
-                p = &procs[i];
-                break;
-            }
-        }
-        spin_unlock_irqrestore(&proc_lock, irq);
-        if (!p) break;
-        if (p->image_base) elf_release(p->image_base);
-        irq = spin_lock_irqsave(&proc_lock);
+    uint32_t irq = spin_lock_irqsave(&proc_lock);
+    for (int i = 1; i < CONFIG_MAX_PROCS; i++) {
+        struct proc *p = &procs[i];
+        if (p->state != PROC_ZOMBIE || !p->reap_orphan) continue;
         p->state = PROC_UNUSED;
         p->reaping = false;
         p->reap_orphan = false;
-        spin_unlock_irqrestore(&proc_lock, irq);
     }
+    spin_unlock_irqrestore(&proc_lock, irq);
 }
 
 static XIP_TEXT void proc_reaper(void *arg)

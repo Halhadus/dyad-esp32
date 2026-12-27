@@ -110,16 +110,21 @@ def test_process_exit(wire, fixture):
                 wire.drain(0.1)
             wire.send_cmd(f"kill {pid}")
         while time.monotonic() < deadline:
-            result = dyadctl.xfer(wire, dyadctl.HC_WAITPID, struct.pack("<i", pid))[2]
-            done, code = struct.unpack("<ii", result)
-            if done:
-                assert (done, code) == (pid, expected), (done, code)
+            listing = wire.send_cmd("ps", ["PID"])
+            if re.search(rf"^\s*{pid}\s+0\s+ZOMBIE\s", listing, re.MULTILINE):
                 break
-            time.sleep(0.05)
         else:
-            raise TimeoutError(f"{kind} process exit did not complete")
+            raise TimeoutError(f"{kind} process did not become a zombie")
+
+        # Both fixtures and hello.elf are linked for arena 0.
+        wire.send_cmd("exec /bin/hello.elf", ["exited status=2"], timeout=8.0)
+        listing = wire.send_cmd("ps", ["PID"])
+        assert re.search(rf"^\s*{pid}\s+0\s+ZOMBIE\s", listing, re.MULTILINE), listing
+
+        result = dyadctl.xfer(wire, dyadctl.HC_WAITPID, struct.pack("<i", pid))[2]
+        assert struct.unpack("<ii", result) == (pid, expected), result
         assert wire.send_cmd("cat /proc/ps", ["TID"]).count("uthread") == baseline.count("uthread")
-    print("[PASS] normal exit and cross-core SIGKILL drain running and blocked workers")
+    print("[PASS] normal exit and cross-core SIGKILL release the ELF arena while the status remains waitable")
 
 
 def main():
@@ -224,11 +229,14 @@ def main():
             wire.send_cmd("efuse", ["mac=", "secure_boot="])
             wire.send_cmd("btn", ["pressed="])
             wire.send_cmd("temp", ["temp="])
-            gdma_before = re.findall(r"timeouts=\d+ errors=\d+", wire.send_cmd("dma"))
-            assert len(gdma_before) == 1, gdma_before
+            gdma_counters = r"periph_bytes=\d+|timeouts=\d+ errors=\d+"
+            gdma_fields = ["periph_bytes=", "timeouts="]
+            gdma_before = re.findall(gdma_counters, wire.send_cmd("dma", gdma_fields))
+            assert len(gdma_before) == 2, gdma_before
             wire.send_cmd("exec /bin/hello.elf", ["exited status=2"], timeout=8.0)
-            gdma_after = re.findall(r"timeouts=\d+ errors=\d+", wire.send_cmd("dma"))
+            gdma_after = re.findall(gdma_counters, wire.send_cmd("dma", gdma_fields))
             assert gdma_after == gdma_before, (gdma_before, gdma_after)
+            print("[PASS] ELF loading leaves peripheral DMA counters unchanged")
             output = wire.send_cmd("exec /bin/smp_bench.elf bg", ["pid="])
             pid = int(re.search(r"pid=(\d+)", output).group(1))
             deadline = time.monotonic() + 15
