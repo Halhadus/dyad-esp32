@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/cap_core.h>
 #include <dyad/bus_proto.h>
 #include <dyad/mm.h>
@@ -402,8 +403,8 @@ int board_get_desc(struct dyad_board_desc *out)
     memset(out, 0, sizeof(*out));
     out->abi_ver = DYAD_HW_ABI_VERSION;
     out->variant_id = 0x53464834u; /* S3FH4R2 */
-    out->resv_pin_lo = ~0x0007fff6u;
-    out->resv_pin_hi = ~0x000007c0u;
+    out->resv_pin_lo = ~gpio_user_mask_lo();
+    out->resv_pin_hi = ~S3FH4R2_USER_MASK_HI;
     out->sdmmc_pins_mask = 0x00007fc0u;
     out->usb_has_otg = 1u;
     out->usb_has_host_vbus = 0u;

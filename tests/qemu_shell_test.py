@@ -217,7 +217,7 @@ def main():
 
             # Hardware / subsystem CLI checks
             wire.send_cmd("pm", ["cpu=", "gov=", "AES", "SARADC", "en=0"])
-            wire.send_cmd("pin", ["19:usb_dm", "20:usb_dp", "43:uart0_tx", "44:uart0_rx", "21:led_rgb", "45:strapping_reserved"])
+            wire.send_cmd("pin", ["3:free", "19:usb_dm", "20:usb_dp", "43:uart0_tx", "44:uart0_rx", "21:led_rgb", "45:strapping_reserved"])
             wire.send_cmd("dbg", ["core0: sp_mon=1", "core1: sp_mon=1", "guard_switches=", "ccount="])
             wire.send_cmd("cache", ["icache_line=", "dcache_line="])
             wire.send_cmd("wdt", ["mwdt0=", "rwdt="])

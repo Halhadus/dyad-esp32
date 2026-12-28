@@ -87,6 +87,8 @@ int main(void)
 
     /* 3. cap_buses */
     struct dyad_gpio_desc gd; assert(gpio_query_cap(1u, &gd) == 0 && gd.rtc_ok && !gd.reserved_board);
+    assert(gpio_query_cap(3u, &gd) == 0 && gd.strapping && !gd.reserved_board);
+    assert(board_check_pin_conflict(&bd, 3u) == 0);
     struct dyad_gpio_debounce db = { .debounce_us = 1000u }; uint8_t lvl = 0;
     assert(gpio_debounce_step(&db, 1u, 100u, &lvl) == 0 && gpio_debounce_step(&db, 1u, 1200u, &lvl) == 1 && lvl == 1u);
     struct dyad_clk_req cr[2] = { { .min_hz = 1000u, .max_hz = 5000u }, { .min_hz = 2000u, .max_hz = 4000u } };

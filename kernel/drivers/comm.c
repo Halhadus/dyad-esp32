@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/dev.h>
 #include <dyad/sync.h>
 #include <dyad/power.h>
@@ -7,11 +8,6 @@
 #include <dyad/bus_proto.h>
 #include <uapi/dyad/ioctl.h>
 #include "../arch/xtensa/regs.h"
-
-extern bool dyad_pin_is_free(int pin);
-extern void gpio_route_in(int pin, int sig);
-extern void gpio_route_out(int pin, int sig);
-extern void gpio_set_pull(int pin, bool pullup, bool pulldown);
 
 #define SIG_I2C0_SCL 89
 #define SIG_I2C0_SDA 90

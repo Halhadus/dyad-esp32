@@ -1,6 +1,25 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include "../arch/xtensa/regs.h"
+
+#ifndef HOST_TEST
+extern bool efuse_jtag_uses_strap(void);
+
+uint32_t gpio_strap_reserved_mask(void)
+{
+    return efuse_jtag_uses_strap() ? BIT(3) : 0u;
+}
+#endif
+
+int gpio_check_strap_pins(const uint8_t *pins, size_t count)
+{
+    uint32_t mask = gpio_strap_reserved_mask();
+    if (!mask) return 0;
+    for (size_t i = 0; i < count; i++)
+        if (pins[i] < 32u && (mask & BIT(pins[i]))) return -EBUSY;
+    return 0;
+}
 
 void gpio_set_dir(int pin, bool output)
 {

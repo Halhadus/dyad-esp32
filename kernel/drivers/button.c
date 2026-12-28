@@ -1,13 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/dev.h>
 #include <dyad/sync.h>
 #include <dyad/time.h>
 #include <uapi/dyad/ioctl.h>
-
-extern void gpio_set_dir(int pin, bool output);
-extern void gpio_set_pull(int pin, bool pullup, bool pulldown);
-extern int  gpio_read(int pin);
 
 #define BOOT_BTN_PIN      0
 #define BTN_DEBOUNCE_MS   25u

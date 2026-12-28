@@ -1,13 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/dev.h>
 #include <dyad/power.h>
 #include <dyad/sync.h>
 #include <dyad/time.h>
 #include <uapi/dyad/ioctl.h>
 #include "../arch/xtensa/regs.h"
-
-extern void gpio_route_out(int pin, int sig);
 
 static spinlock_t led_lock = SPINLOCK_INIT;
 

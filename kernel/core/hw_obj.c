@@ -5,6 +5,7 @@
  * All runtime tables are lazily allocated from internal DMA-capable heap so
  * static DRAM/BSS overhead is a single pointer. */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/hw_obj.h>
 #include <dyad/mm.h>
 #include <dyad/sync.h>
@@ -136,7 +137,7 @@ static XIP_TEXT void board_apply_preset_locked(struct board_desc *b, uint8_t var
     b->xtal_hz = 40000000u;
     b->max_cpu_hz = 240000000u;
     /* Protect strapping/flash/PSRAM GPIOs (26..37 on ESP32-S3FH4R2/quad) and USB D-/D+ (19,20) by default. */
-    b->reserved_gpio_lo = (1u << 19) | (1u << 20) |
+    b->reserved_gpio_lo = gpio_strap_reserved_mask() | (1u << 19) | (1u << 20) |
                           (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29) | (1u << 30) | (1u << 31);
     b->reserved_gpio_hi = (1u << 0) | (1u << 1) | (1u << 2); /* GPIO32, GPIO33, GPIO34 */
     b->safe_pullup_lo = (1u << 0); /* boot strap GPIO0 safe; GPIO45 is in hi word */

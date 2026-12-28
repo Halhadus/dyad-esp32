@@ -12,8 +12,17 @@ extern int ets_efuse_download_modes_disabled(void);
 int efuse_get_chip_rev(uint8_t *major, uint8_t *minor);
 
 #define EFUSE_DIS_USB_OTG         BIT(13)
+#define EFUSE_DIS_PAD_JTAG        BIT(19)
 #define EFUSE_DIS_USB_JTAG        BIT(22)
 #define EFUSE_DIS_USB_SERIAL_JTAG BIT(23)
+#define EFUSE_STRAP_JTAG_SEL      BIT(24)
+
+IRAM_ATTR bool efuse_jtag_uses_strap(void)
+{
+    uint32_t repeat2 = REG_READ(EFUSE_RD_REPEAT_DATA2);
+    return (repeat2 & (EFUSE_STRAP_JTAG_SEL | EFUSE_DIS_USB_JTAG)) == EFUSE_STRAP_JTAG_SEL &&
+           (REG_READ(EFUSE_RD_REPEAT_DATA0) & EFUSE_DIS_PAD_JTAG) == 0u;
+}
 
 int efuse_get_mac(uint8_t mac[6])
 {

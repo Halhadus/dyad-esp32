@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/dev.h>
 #include <dyad/irq.h>
 #include <dyad/power.h>
@@ -7,7 +8,6 @@
 #include <uapi/dyad/ioctl.h>
 #include "../arch/xtensa/regs.h"
 
-extern void gpio_route_in(int pin, int sig);
 extern int64_t ktime_get_us(void);
 
 static int64_t pcnt_ext_acc[4];
@@ -49,6 +49,7 @@ static XIP_TEXT int pcnt_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, voi
         extern uint32_t pcnt_ns_to_filter_cycles(uint32_t apb_hz, uint32_t ns);
         const struct dyad_pcnt_cfg *c = arg;
         if (c->unit > 3) rc = -EINVAL;
+        else if (gpio_pin_is_strap_reserved(c->pulse_pin) || gpio_pin_is_strap_reserved(c->ctrl_pin)) rc = -EBUSY;
         else {
             uint32_t filt = pcnt_ns_to_filter_cycles(CONFIG_APB_FREQ_HZ, (uint32_t)c->filter * 100u);
             if (filt > 0x3ffu) filt = 0x3ffu;
@@ -64,6 +65,7 @@ static XIP_TEXT int pcnt_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, voi
     } else if (cmd == DYAD_PCNT_EXT_CFG) {
         const struct dyad_pcnt_ext *e = arg;
         if (e->unit > 3 || e->ch > 1) rc = -EINVAL;
+        else if (gpio_pin_is_strap_reserved(e->pulse_pin) || gpio_pin_is_strap_reserved(e->ctrl_pin)) rc = -EBUSY;
         else {
             uint32_t c0 = REG_READ(PCNT_U_CONF0_REG(e->unit));
             uint32_t shift = e->ch ? 24u : 16u;

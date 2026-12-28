@@ -3,6 +3,7 @@
  * GPIO/Pin Control (§8), Clock/Reset/Power (§9), and Timer Objects (§10).
  * Lazy-allocated from internal heap (4 B static BSS). */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/hw_ctl.h>
 #include <dyad/hw_coreext.h>
 #include <dyad/hw_abi9.h>
@@ -190,6 +191,7 @@ XIP_TEXT int hwc_mem_frag_stats(uint32_t *ui, uint32_t *up, uint32_t *act)
 /* ================= §8 GPIO / Pinmux ================= */
 XIP_TEXT int hwc_gpio_claim_group(uint32_t lo, uint32_t hi, int pid)
 {
+    if (lo & gpio_strap_reserved_mask()) return -EBUSY;
     uint32_t fl = spin_lock_irqsave(&g_hwc_lock);
     struct hwc_state *st = hwc_ensure();
     if (!st) { spin_unlock_irqrestore(&g_hwc_lock, fl); return -ENOMEM; }
@@ -206,6 +208,7 @@ XIP_TEXT int hwc_gpio_claim_group(uint32_t lo, uint32_t hi, int pid)
 
 XIP_TEXT int hwc_gpio_atomic_set_clr(uint32_t set_m, uint32_t clr_m, uint32_t *out)
 {
+    if ((set_m | clr_m) & gpio_strap_reserved_mask()) return -EBUSY;
     uint32_t fl = spin_lock_irqsave(&g_hwc_lock);
     struct hwc_state *st = hwc_ensure();
     if (!st) { spin_unlock_irqrestore(&g_hwc_lock, fl); return -ENOMEM; }
@@ -218,6 +221,7 @@ XIP_TEXT int hwc_gpio_atomic_set_clr(uint32_t set_m, uint32_t clr_m, uint32_t *o
 XIP_TEXT int hwc_gpio_cfg_pin(uint8_t pin, uint8_t drive, uint8_t pull, uint8_t edge, bool od, bool hold, bool wk)
 {
     if (pin > 48u || drive > 3u || pull > 2u || edge > 5u) return -EINVAL;
+    if (gpio_pin_is_strap_reserved(pin)) return -EBUSY;
     uint32_t fl = spin_lock_irqsave(&g_hwc_lock);
     struct hwc_state *st = hwc_ensure();
     if (!st) { spin_unlock_irqrestore(&g_hwc_lock, fl); return -ENOMEM; }

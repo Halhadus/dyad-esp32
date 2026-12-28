@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/dev.h>
 #include <dyad/gdma.h>
 #include <dyad/irq.h>
@@ -9,10 +10,6 @@
 #include <dyad/cap_analog_pwm.h>
 #include <uapi/dyad/ioctl.h>
 #include "../arch/xtensa/regs.h"
-
-extern bool dyad_pin_is_free(int pin);
-extern void gpio_route_out(int pin, int sig);
-extern void gpio_route_in(int pin, int sig);
 
 static spinlock_t rmt_lock = SPINLOCK_INIT;
 static uint8_t rmt_mem_blocks[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };

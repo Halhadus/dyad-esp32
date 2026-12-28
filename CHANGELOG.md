@@ -3,6 +3,10 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [0.9.007] - 2026-12-28
+
+- Reserve GPIO3 only when the eFuse configuration uses it for JTAG source selection at reset.
+
 ## [0.9.006] - 2026-12-27
 
 - Complete the World 1 data-bus handshake before accessing kernel memory on exception entry.

@@ -10,14 +10,14 @@
 #include <uapi/dyad/ioctl.h>
 
 /* 1. Dynamic pin-ownership contract */
-static bool sim_peer = false;
+static bool sim_peer = false, sim_gpio3_jtag = false;
 static bool pin_is_interconnect(int pin) { return pin == 1 || pin == 2 || (pin >= 4 && pin <= 13); }
 static bool sim_pin_is_free(int pin)
 {
     if (pin < 0 || pin > 48) return false;
     if (pin >= 22 && pin <= 25) return false;
     if (pin >= 26 && pin <= 37) return false;
-    if (pin == 0 || pin == 3 || pin == 19 || pin == 20 || pin == 21 ||
+    if (pin == 0 || (pin == 3 && sim_gpio3_jtag) || pin == 19 || pin == 20 || pin == 21 ||
         pin == 43 || pin == 44 || pin == 45 || pin == 46 || pin == 47 || pin == 48)
         return false;
     if (sim_peer && pin_is_interconnect(pin)) return false;
@@ -30,7 +30,11 @@ static void test_dynamic_pin_ownership(void)
     assert(sim_pin_is_free(1));
     assert(sim_pin_is_free(2));
     for (int p = 4; p <= 14; p++) assert(sim_pin_is_free(p));
-    assert(!sim_pin_is_free(0) && !sim_pin_is_free(3) && !sim_pin_is_free(43) && !sim_pin_is_free(44) && !sim_pin_is_free(19) && !sim_pin_is_free(20) && !sim_pin_is_free(45));
+    assert(sim_pin_is_free(3));
+    sim_gpio3_jtag = true;
+    assert(!sim_pin_is_free(3));
+    sim_gpio3_jtag = false;
+    assert(!sim_pin_is_free(0) && !sim_pin_is_free(43) && !sim_pin_is_free(44) && !sim_pin_is_free(19) && !sim_pin_is_free(20) && !sim_pin_is_free(45));
 
     sim_peer = true; /* paired dual-node edge header interconnect */
     assert(!sim_pin_is_free(1) && !sim_pin_is_free(2));

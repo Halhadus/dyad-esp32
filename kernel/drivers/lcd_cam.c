@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/dev.h>
 #include <dyad/gdma.h>
 #include <dyad/irq.h>
@@ -9,9 +10,6 @@
 #include <dyad/sync.h>
 #include <uapi/dyad/ioctl.h>
 #include "../arch/xtensa/regs.h"
-
-extern void gpio_route_out(int pin, int sig);
-extern void gpio_route_in(int pin, int sig);
 
 struct lcd_cam_state {
     uint8_t mode;
@@ -122,6 +120,12 @@ static int lc_set_cfg(const struct dyad_lcd_cam_cfg *c)
 static int lc_set_timing(const struct dyad_lcd_timing *t)
 {
     if (!t || !t->h_res || !t->v_res) return -EINVAL;
+    const uint8_t ctrl_pins[] = { t->pclk_pin, t->hsync_pin, t->vsync_pin, t->de_pin };
+    int rc = gpio_check_strap_pins(ctrl_pins, ARRAY_SIZE(ctrl_pins));
+    if (rc < 0) return rc;
+    size_t data_count = MIN((size_t)lc_st.bus_width, ARRAY_SIZE(t->data_pins));
+    rc = gpio_check_strap_pins(t->data_pins, data_count);
+    if (rc < 0) return rc;
     pm_runtime_get(DYAD_PM_LCD_CAM);
     uint32_t vt = (uint32_t)t->v_res + (uint32_t)t->vbp + (uint32_t)t->vsw + (uint32_t)t->vfp;
     uint32_t ht = (uint32_t)t->h_res + (uint32_t)t->hbp + (uint32_t)t->hsw + (uint32_t)t->hfp;
@@ -146,7 +150,7 @@ static int lc_set_timing(const struct dyad_lcd_timing *t)
     if (t->hsync_pin != 0xff) { if (lc_st.mode == 3) gpio_route_in(t->hsync_pin, SIG_CAM_H_SYNC_IN); else gpio_route_out(t->hsync_pin, SIG_LCD_H_SYNC_OUT); routed++; }
     if (t->vsync_pin != 0xff) { if (lc_st.mode == 3) gpio_route_in(t->vsync_pin, SIG_CAM_V_SYNC_IN); else gpio_route_out(t->vsync_pin, SIG_LCD_V_SYNC_OUT); routed++; }
     if (t->de_pin != 0xff)    { if (lc_st.mode == 3) gpio_route_in(t->de_pin, SIG_CAM_H_ENABLE_IN); else gpio_route_out(t->de_pin, SIG_LCD_H_ENABLE_OUT); routed++; }
-    for (int i = 0; i < (int)lc_st.bus_width && i < 16; i++) {
+    for (size_t i = 0; i < data_count; i++) {
         if (t->data_pins[i] != 0xff) {
             if (lc_st.mode == 3) gpio_route_in(t->data_pins[i], SIG_CAM_DATA_IN0 + i);
             else gpio_route_out(t->data_pins[i], SIG_LCD_DATA_OUT0 + i);

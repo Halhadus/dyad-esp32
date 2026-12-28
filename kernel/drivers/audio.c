@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/dev.h>
 #include <dyad/gdma.h>
 #include <dyad/irq.h>
@@ -11,8 +12,6 @@
 #include <uapi/dyad/ioctl.h>
 #include "../arch/xtensa/regs.h"
 
-extern void gpio_route_out(int pin, int sig);
-extern void gpio_route_in(int pin, int sig);
 extern int64_t ktime_get_us(void);
 
 #define I2S_RING_SZ  512u
@@ -176,6 +175,9 @@ static int i2s_cfg_ext(struct i2s_unit *u, const struct dyad_i2s_ext_cfg *c)
         return 0;
     }
     if (c->bits != 8 && c->bits != 16 && c->bits != 24 && c->bits != 32) return -EINVAL;
+    const uint8_t pins[] = { c->mclk_pin, c->bck_pin, c->ws_pin, c->tx_pin, c->rx_pin };
+    int rc = gpio_check_strap_pins(pins, ARRAY_SIZE(pins));
+    if (rc < 0) return rc;
     unsigned pm = i ? DYAD_PM_I2S1 : DYAD_PM_I2S0;
     pm_runtime_get(pm);
     uint32_t clk_bit = i ? SYSTEM_CLK_EN_I2S1 : SYSTEM_CLK_EN_I2S0;

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/devmodel.h>
 #include <dyad/sync.h>
 #include <dyad/power.h>
@@ -270,6 +271,7 @@ uint32_t dm_reg_get_mv(enum dm_reg_id id)
 int dm_pinctrl_claim(int pin, const char *owner)
 {
     if (pin < 0 || pin >= DM_MAX_PINS || !owner) return -EINVAL;
+    if (gpio_pin_is_strap_reserved((unsigned)pin)) return -EBUSY;
     uint32_t f = spin_lock_irqsave(&dm_lock);
     if (pin_owners[pin] && strcmp(pin_owners[pin], owner) != 0) {
         spin_unlock_irqrestore(&dm_lock, f);

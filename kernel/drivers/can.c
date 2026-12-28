@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/dev.h>
 #include <dyad/irq.h>
 #include <dyad/power.h>
@@ -9,9 +10,6 @@
 #include <uapi/dyad/ioctl.h>
 #include "../arch/xtensa/regs.h"
 
-extern void gpio_route_out(int pin, int sig);
-extern void gpio_route_in(int pin, int sig);
-extern bool dyad_pin_is_free(int pin);
 extern int64_t ktime_get_us(void);
 
 #define CAN_RXQ_LEN 16

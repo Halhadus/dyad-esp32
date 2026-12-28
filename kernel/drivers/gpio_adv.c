@@ -1,16 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/dev.h>
 #include <dyad/irq.h>
 #include <dyad/time.h>
 #include <dyad/sync.h>
 #include <uapi/dyad/ioctl.h>
 #include "../arch/xtensa/regs.h"
-
-extern void gpio_set_dir(int pin, bool output);
-extern void gpio_set_pull(int pin, bool pullup, bool pulldown);
-extern void gpio_write(int pin, int level);
-extern int  gpio_read(int pin);
 
 #define GPIO_EV_MAX 32
 static struct dyad_gpio_event ev_q[GPIO_EV_MAX];
@@ -24,7 +20,7 @@ static const char *pin_role(int pin)
     if (pin >= 22 && pin <= 25) return "unbonded";
     if (pin >= 26 && pin <= 37) return "flash_psram";
     if (pin == 0)  return "boot_button";
-    if (pin == 3)  return "strapping_reserved";
+    if (gpio_pin_is_strap_reserved((unsigned)pin)) return "strapping_reserved";
     if (pin == 19) return "usb_dm";
     if (pin == 20) return "usb_dp";
     if (pin == 21) return "led_rgb";
@@ -37,8 +33,9 @@ static const char *pin_role(int pin)
 
 bool dyad_pin_is_free(int pin)
 {
-    const char *r = pin_role(pin);
-    return r[0] == 'f' && r[1] == 'r' && r[2] == 'e' && r[3] == 'e' && r[4] == '\0';
+    if (pin < 0 || pin > 48) return false;
+    return pin < 32 ? (gpio_user_mask_lo() & BIT(pin)) != 0u
+                    : (S3FH4R2_USER_MASK_HI & BIT(pin - 32)) != 0u;
 }
 
 static void gpio_isr(void *arg)
@@ -108,6 +105,7 @@ static int gpio_info_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void *a
     if (cmd == DYAD_GPIO_RTC_HOLD) {
         const struct dyad_gpio_val *v = arg;
         if (v->pin > 21) return -EINVAL;
+        if (v->level && gpio_pin_is_strap_reserved(v->pin)) return -EBUSY;
         uint32_t hold_reg = DR_RTCCNTL_BASE + 0x00d8u; /* RTC_CNTL_PAD_HOLD_REG */
         if (v->level) REG_SET_BIT(hold_reg, BIT((uint32_t)v->pin));
         else REG_CLR_BIT(hold_reg, BIT((uint32_t)v->pin));

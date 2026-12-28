@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/dev.h>
 #include <dyad/gdma.h>
 #include <dyad/power.h>
@@ -8,10 +9,6 @@
 #include <dyad/cap_buses.h>
 #include <uapi/dyad/ioctl.h>
 #include "../arch/xtensa/regs.h"
-
-extern void gpio_route_out(int pin, int sig);
-extern void gpio_route_in(int pin, int sig);
-extern void gpio_set_pull(int pin, bool pullup, bool pulldown);
 
 struct spi_bus_state {
     uint8_t  bus;      /* 0=SPI2, 1=SPI3 */
@@ -58,6 +55,11 @@ static int spi_configure(struct spi_bus_state *st, const struct dyad_spi_cfg *c)
     if (!c || c->mode > 3 || (c->width != 1 && c->width != 2 && c->width != 4)) return -EINVAL;
     int max_cs = st->bus == 0 ? 5 : 2;
     if (c->cs_id > max_cs) return -EINVAL;
+    const uint8_t pins[] = { c->sclk_pin, c->mosi_pin, c->miso_pin, c->cs_pin };
+    int rc = gpio_check_strap_pins(pins, ARRAY_SIZE(pins));
+    if (rc < 0) return rc;
+    if (st->bus == 0 && c->width == 4 &&
+        (gpio_pin_is_strap_reserved(c->wp_pin) || gpio_pin_is_strap_reserved(c->hd_pin))) return -EBUSY;
 
     pm_runtime_get(st->bus ? DYAD_PM_SPI3 : DYAD_PM_SPI2);
     uint32_t b = spi_base(st->bus);

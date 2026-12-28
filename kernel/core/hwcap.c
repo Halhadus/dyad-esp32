@@ -3,6 +3,7 @@
  * memory capability query, compute discovery, clock readback, cost estimates,
  * and /dev/hwcap + /proc/hwcap read-only export. */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/hwcap.h>
 #include <dyad/cap_core.h>
 #include <dyad/mm.h>
@@ -47,11 +48,6 @@ static const struct dyad_hw_topo_entry g_hw_topo[] = {
     { HWID_RNG,    -1,  0, 1,  0, 0, HWCAP_CRYPTO,                                                           0x6003507cu, 0x0010u, "rng" },
     { HWID_ULP,    -1,  0, 1, 39, 0, HWCAP_IRQ | HWCAP_ULP | HWCAP_TIMER,                                    0x50000000u, 0x2000u, "ulp" },
 };
-
-/* Usable GPIO masks on ESP32-S3FH4R2 (excluding 0=boot, 3/45/46=strapping, 19/20=USB, 21=LED,
- * 22..25=unbonded, 26..37=flash/PSRAM, 43/44=UART0, 47/48=internal reserved) */
-#define S3FH4R2_USER_MASK_LO  0x0007fff6u /* GPIO 1,2,4..18 */
-#define S3FH4R2_USER_MASK_HI  0x000007c0u /* GPIO 38..42 */
 
 int hwcap_readback_clocks(struct dyad_hw_clocks *out)
 {
@@ -134,7 +130,7 @@ int hwcap_query(struct dyad_hw_desc *out, uint32_t req_abi, uint32_t out_size)
     out->psram_largest_free = (uint32_t)heap_largest_free(MEM_PSRAM);
     out->flash_total = 4u * 1024u * 1024u;
     out->rtc_slow_total = 8192u;
-    out->user_pin_mask_lo = S3FH4R2_USER_MASK_LO;
+    out->user_pin_mask_lo = gpio_user_mask_lo();
     out->user_pin_mask_hi = S3FH4R2_USER_MASK_HI;
     out->pin_count = 49u;
     out->spi_hosts = 2u;

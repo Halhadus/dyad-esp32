@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/dev.h>
 #include <dyad/irq.h>
 #include <dyad/power.h>
@@ -7,10 +8,6 @@
 #include <dyad/cap_analog_pwm.h>
 #include <uapi/dyad/ioctl.h>
 #include "../arch/xtensa/regs.h"
-
-extern bool dyad_pin_is_free(int pin);
-extern void gpio_route_out(int pin, int sig);
-extern void gpio_route_in(int pin, int sig);
 
 static uint8_t sd_owner_mask = 0;
 static uint32_t ledc_fade_done_cnt = 0;
@@ -88,6 +85,7 @@ static int sd_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void *arg)
         const struct dyad_sd_cfg *c = arg;
         extern int32_t sdm_density_clamp(int32_t val);
         if (c->ch > 7) return -EINVAL;
+        if (gpio_pin_is_strap_reserved(c->pin)) return -EBUSY;
         sd_owner_mask |= BIT((uint32_t)c->ch);
         int8_t clamped = (int8_t)sdm_density_clamp(c->duty);
         REG_WRITE(GPIO_SD_CH_REG(c->ch), ((uint32_t)(uint8_t)clamped) | ((uint32_t)c->prescale << 8));
@@ -118,6 +116,10 @@ static XIP_TEXT int mcpwm_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, vo
     if (cmd == DYAD_MCPWM_CFG) {
         const struct dyad_mcpwm_cfg *c = arg;
         if (c->timer > 2 || c->op > 2) { pm_runtime_put(pm); return -EINVAL; }
+        if (gpio_pin_is_strap_reserved(c->pin_a) || gpio_pin_is_strap_reserved(c->pin_b)) {
+            pm_runtime_put(pm);
+            return -EBUSY;
+        }
         REG_WRITE(MCPWM_TIMER_CFG0_REG(grp, c->timer), ((uint32_t)c->period << 8) | c->prescale);
         REG_WRITE(MCPWM_TIMER_CFG1_REG(grp, c->timer), (c->flags & 1u) ? (2u << 0) : 0u);
         REG_WRITE(MCPWM_GEN_TSTMP_A_REG(grp, c->op), c->duty_a);
@@ -138,6 +140,10 @@ static XIP_TEXT int mcpwm_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, vo
     if (cmd == DYAD_MCPWM_EXT_CFG) {
         const struct dyad_mcpwm_ext *e = arg;
         if (e->timer > 2 || e->op > 2) { pm_runtime_put(pm); return -EINVAL; }
+        if (gpio_pin_is_strap_reserved(e->fault_pin) || (e->cap_ch < 3 && gpio_pin_is_strap_reserved(e->cap_pin))) {
+            pm_runtime_put(pm);
+            return -EBUSY;
+        }
         REG_WRITE(MCPWM_GEN_TSTMP_B_REG(grp, e->op), e->duty_b);
         REG_WRITE(MCPWM_GEN_A_REG(grp, e->op), (e->gen_a_tez & 3u) | ((uint32_t)(e->gen_a_utea & 3u) << 4));
         REG_WRITE(MCPWM_GEN_B_REG(grp, e->op), (e->gen_b_tez & 3u) | ((uint32_t)(e->gen_b_uteb & 3u) << 6)); /* UTEB [7:6] */

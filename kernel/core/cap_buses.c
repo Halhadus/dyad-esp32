@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/gpio.h>
 #include <dyad/cap_buses.h>
 
 /* ---- §8 GPIO ---- */
@@ -12,8 +13,8 @@ int gpio_query_cap(uint8_t pin, struct dyad_gpio_desc *out)
     out->analog_ok = (pin >= 1u && pin <= 20u) ? 1u : 0u;
     out->touch_ok = (pin >= 1u && pin <= 14u) ? 1u : 0u;
     out->strapping = (pin == 0u || pin == 3u || pin == 45u || pin == 46u) ? 1u : 0u;
-    uint32_t user_lo = 0x0007fff6u, user_hi = 0x000007c0u;
-    bool free = (pin < 32u) ? ((user_lo & (1u << pin)) != 0u) : ((user_hi & (1u << (pin - 32u))) != 0u);
+    bool free = (pin < 32u) ? ((gpio_user_mask_lo() & BIT(pin)) != 0u)
+                           : ((S3FH4R2_USER_MASK_HI & BIT(pin - 32u)) != 0u);
     out->reserved_board = free ? 0u : 1u;
     return 0;
 }
