@@ -127,6 +127,13 @@ static int devfs_ioctl(struct vfs_file *f, uint32_t cmd, void *arg)
     return (d && d->ops->ioctl) ? d->ops->ioctl(d->priv, f, cmd, arg) : -ENOTTY;
 }
 
+static int devfs_poll(struct vfs_file *f, int events)
+{
+    struct device *d = f->device;
+    if (f->is_dir) return events & DYAD_POLLIN;
+    return (d && d->ops->poll) ? d->ops->poll(d->priv, f, events) : 0;
+}
+
 static int devfs_getdents(struct vfs_file *f, struct dyad_dirent *buf, size_t n)
 {
     if (!f->is_dir) return -ENOTDIR;
@@ -186,7 +193,7 @@ static int devfs_stat(struct vfs_mount *m, const char *path, struct dyad_stat *s
 static const struct vfs_ops devfs_ops = {
     .open = devfs_open, .close = devfs_close, .read = devfs_read,
     .write = devfs_write, .lseek = devfs_lseek, .ioctl = devfs_ioctl,
-    .fstat = devfs_fstat, .stat = devfs_stat, .getdents = devfs_getdents
+    .fstat = devfs_fstat, .stat = devfs_stat, .getdents = devfs_getdents, .poll = devfs_poll
 };
 
 int devfs_init(void)

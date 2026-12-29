@@ -73,6 +73,7 @@ struct mq_slot {
     char name[24];
     size_t max_msgs;
     size_t count;
+    uint8_t order[IPC_MQ_DEPTH];
     struct mq_msg msgs[IPC_MQ_DEPTH];
     struct wait_queue rd_wq;
     struct wait_queue wr_wq;
@@ -129,9 +130,17 @@ void ipc_init(void)
     }
 }
 
+static int ipc_name_slot(const char *name, bool used, const char *stored, int index, int *free_slot)
+{
+    if (used) return strcmp(stored, name) == 0 ? index : -1;
+    if (*free_slot < 0) *free_slot = index;
+    return -1;
+}
+
 int ipc_mq_open(const char *name, size_t max_msgs)
 {
     if (!name || !name[0]) return -EINVAL;
+    if (strnlen(name, sizeof(mqs[0].name)) == sizeof(mqs[0].name)) return -ENAMETOOLONG;
     if (max_msgs == 0 || max_msgs > IPC_MQ_DEPTH) max_msgs = IPC_MQ_DEPTH;
     int rg = 0;
 #ifndef HOST_TEST
@@ -139,41 +148,46 @@ int ipc_mq_open(const char *name, size_t max_msgs)
     rg = curp ? curp->rgroup_id : 0;
 #endif
     uint32_t f = spin_lock_irqsave(&ipc_lock);
+    int slot = -1;
     for (int i = 0; i < IPC_MAX_MQ; i++) {
-        if (mqs[i].used && strcmp(mqs[i].name, name) == 0) {
+        int existing = ipc_name_slot(name, mqs[i].used, mqs[i].name, i, &slot);
+        if (existing >= 0) {
             spin_unlock_irqrestore(&ipc_lock, f);
-            return i;
+            return existing;
         }
     }
+#ifndef HOST_TEST
+    if (!rgroup_check_ipc(rg, 1u)) slot = -1;
+#endif
+    if (slot < 0) { spin_unlock_irqrestore(&ipc_lock, f); return -ENOSPC; }
+    struct mq_slot *q = &mqs[slot];
+    spin_lock(&q->lock);
+    q->owner_rg = (int8_t)rg;
+    strlcpy(q->name, name, sizeof(q->name));
+    q->max_msgs = max_msgs;
+    q->count = 0;
+    memset(q->msgs, 0, sizeof(q->msgs));
+    q->used = true;
+    spin_unlock(&q->lock);
     spin_unlock_irqrestore(&ipc_lock, f);
 #ifndef HOST_TEST
-    if (!rgroup_check_ipc(rg, 1u)) return -ENOSPC;
+    rgroup_charge_ipc(rg, 1);
 #endif
-    f = spin_lock_irqsave(&ipc_lock);
-    for (int i = 0; i < IPC_MAX_MQ; i++) {
-        if (!mqs[i].used) {
-            mqs[i].used = true;
-            mqs[i].owner_rg = (int8_t)rg;
-            strlcpy(mqs[i].name, name, sizeof(mqs[i].name));
-            mqs[i].max_msgs = max_msgs;
-            mqs[i].count = 0;
-            memset(mqs[i].msgs, 0, sizeof(mqs[i].msgs));
-            spin_unlock_irqrestore(&ipc_lock, f);
-#ifndef HOST_TEST
-            rgroup_charge_ipc(rg, 1);
-#endif
-            return i;
-        }
-    }
-    spin_unlock_irqrestore(&ipc_lock, f);
-    return -ENOSPC;
+    return slot;
+}
+
+static ktime_t mq_deadline(ktime_t timeout_us)
+{
+    if (timeout_us <= 0) return 0;
+    ktime_t now = ktime_get_us();
+    return now + MIN(timeout_us, INT64_MAX - now);
 }
 
 int ipc_mq_send(int mqd, const void *msg, size_t len, uint8_t prio, ktime_t timeout_us)
 {
     if (mqd < 0 || mqd >= IPC_MAX_MQ || !msg || len > IPC_MQ_MAX_MSG) return -EINVAL;
     struct mq_slot *q = &mqs[mqd];
-    ktime_t deadline = timeout_us > 0 ? ktime_get_us() + timeout_us : 0;
+    ktime_t deadline = mq_deadline(timeout_us);
     for (;;) {
         uint32_t f = spin_lock_irqsave(&q->lock);
         if (!q->used) { spin_unlock_irqrestore(&q->lock, f); return -ENOENT; }
@@ -184,7 +198,7 @@ int ipc_mq_send(int mqd, const void *msg, size_t len, uint8_t prio, ktime_t time
                     q->msgs[i].prio = prio;
                     q->msgs[i].len = (uint16_t)len;
                     memcpy(q->msgs[i].data, msg, len);
-                    q->count++;
+                    q->order[q->count++] = (uint8_t)i;
                     g_ipc_stats.mq_sent++;
                     spin_unlock_irqrestore(&q->lock, f);
                     trace_record_event(TRACE_IPC_SEND, 26, (uint32_t)mqd, (uint32_t)len);
@@ -196,8 +210,9 @@ int ipc_mq_send(int mqd, const void *msg, size_t len, uint8_t prio, ktime_t time
         g_ipc_stats.backpressure_hits++;
         spin_unlock_irqrestore(&q->lock, f);
         if (timeout_us < 0) { g_ipc_stats.mq_drops++; return -EAGAIN; }
-        if (deadline && ktime_get_us() >= deadline) { g_ipc_stats.mq_drops++; return -ETIMEDOUT; }
-        if (wq_wait_interruptible(&q->wr_wq, 5000) == -EINTR) return -EINTR;
+        ktime_t remaining = deadline ? deadline - ktime_get_us() : 5000;
+        if (remaining <= 0) { g_ipc_stats.mq_drops++; return -ETIMEDOUT; }
+        if (wq_wait_interruptible(&q->wr_wq, MIN(remaining, 5000)) == -EINTR) return -EINTR;
     }
 }
 
@@ -219,21 +234,21 @@ int ipc_mq_recv(int mqd, void *buf, size_t cap, uint8_t *prio_out, ktime_t timeo
 {
     if (mqd < 0 || mqd >= IPC_MAX_MQ || !buf) return -EINVAL;
     struct mq_slot *q = &mqs[mqd];
-    ktime_t deadline = timeout_us > 0 ? ktime_get_us() + timeout_us : 0;
+    ktime_t deadline = mq_deadline(timeout_us);
     for (;;) {
         uint32_t f = spin_lock_irqsave(&q->lock);
         if (!q->used) { spin_unlock_irqrestore(&q->lock, f); return -ENOENT; }
-        int best = -1;
-        for (int i = 0; i < IPC_MQ_DEPTH; i++) {
-            if (q->msgs[i].used && (best < 0 || q->msgs[i].prio > q->msgs[best].prio))
-                best = i;
-        }
-        if (best >= 0) {
-            size_t len = MIN(cap, (size_t)q->msgs[best].len);
-            memcpy(buf, q->msgs[best].data, len);
-            if (prio_out) *prio_out = q->msgs[best].prio;
-            q->msgs[best].used = false;
+        if (q->count > 0) {
+            size_t best = 0;
+            for (size_t i = 1; i < q->count; i++)
+                if (q->msgs[q->order[i]].prio > q->msgs[q->order[best]].prio) best = i;
+            struct mq_msg *msg = &q->msgs[q->order[best]];
+            size_t len = MIN(cap, (size_t)msg->len);
+            memcpy(buf, msg->data, len);
+            if (prio_out) *prio_out = msg->prio;
+            msg->used = false;
             q->count--;
+            memmove(&q->order[best], &q->order[best + 1], q->count - best);
             g_ipc_stats.mq_recv++;
             spin_unlock_irqrestore(&q->lock, f);
             trace_record_event(TRACE_IPC_RECV, 26, (uint32_t)mqd, (uint32_t)len);
@@ -242,8 +257,9 @@ int ipc_mq_recv(int mqd, void *buf, size_t cap, uint8_t *prio_out, ktime_t timeo
         }
         spin_unlock_irqrestore(&q->lock, f);
         if (timeout_us < 0) return -EAGAIN;
-        if (deadline && ktime_get_us() >= deadline) return -ETIMEDOUT;
-        if (wq_wait_interruptible(&q->rd_wq, 5000) == -EINTR) return -EINTR;
+        ktime_t remaining = deadline ? deadline - ktime_get_us() : 5000;
+        if (remaining <= 0) return -ETIMEDOUT;
+        if (wq_wait_interruptible(&q->rd_wq, MIN(remaining, 5000)) == -EINTR) return -EINTR;
     }
 }
 
@@ -252,7 +268,8 @@ int ipc_mq_close(int mqd)
     if (mqd < 0 || mqd >= IPC_MAX_MQ) return -EINVAL;
     bool was = false;
     int owner = 0;
-    uint32_t f = spin_lock_irqsave(&mqs[mqd].lock);
+    uint32_t f = spin_lock_irqsave(&ipc_lock);
+    spin_lock(&mqs[mqd].lock);
     if (mqs[mqd].used) {
         mqs[mqd].used = false;
         owner = mqs[mqd].owner_rg;
@@ -260,7 +277,8 @@ int ipc_mq_close(int mqd)
         mqs[mqd].count = 0;
         was = true;
     }
-    spin_unlock_irqrestore(&mqs[mqd].lock, f);
+    spin_unlock(&mqs[mqd].lock);
+    spin_unlock_irqrestore(&ipc_lock, f);
     if (was) {
 #ifndef HOST_TEST
         rgroup_charge_ipc(owner, -1);
@@ -277,6 +295,7 @@ int ipc_mq_close(int mqd)
 int ipc_shm_create(const char *name, size_t size, uint32_t mem_flags)
 {
     if (!name || !size) return -EINVAL;
+    if (strnlen(name, sizeof(shms[0].name)) == sizeof(shms[0].name)) return -ENAMETOOLONG;
     int rg = 0;
 #ifndef HOST_TEST
     struct proc *curp = proc_current();
@@ -294,25 +313,33 @@ int ipc_shm_create(const char *name, size_t size, uint32_t mem_flags)
     void *mem = kzalloc(size, mem_flags ? mem_flags : MEM_KERNEL);
     if (!mem) return -ENOMEM;
     f = spin_lock_irqsave(&ipc_lock);
+    int slot = -1;
     for (int i = 0; i < IPC_MAX_SHM; i++) {
-        if (!shms[i].used) {
-            shms[i].used = true;
-            shms[i].owner_rg = (int8_t)rg;
-            strlcpy(shms[i].name, name, sizeof(shms[i].name));
-            shms[i].base = mem;
-            shms[i].size = size;
-            shms[i].refs = 0;
-            g_ipc_stats.shm_active++;
+        int existing = ipc_name_slot(name, shms[i].used, shms[i].name, i, &slot);
+        if (existing >= 0) {
             spin_unlock_irqrestore(&ipc_lock, f);
-#ifndef HOST_TEST
-            rgroup_charge_ipc(rg, 1);
-#endif
-            return i;
+            kfree(mem);
+            return existing;
         }
     }
+    if (slot < 0) {
+        spin_unlock_irqrestore(&ipc_lock, f);
+        kfree(mem);
+        return -ENOSPC;
+    }
+    struct shm_slot *shm = &shms[slot];
+    shm->used = true;
+    shm->owner_rg = (int8_t)rg;
+    strlcpy(shm->name, name, sizeof(shm->name));
+    shm->base = mem;
+    shm->size = size;
+    shm->refs = 0;
+    g_ipc_stats.shm_active++;
     spin_unlock_irqrestore(&ipc_lock, f);
-    kfree(mem);
-    return -ENOSPC;
+#ifndef HOST_TEST
+    rgroup_charge_ipc(rg, 1);
+#endif
+    return slot;
 }
 
 void *ipc_shm_attach(int shmid, size_t *size_out)

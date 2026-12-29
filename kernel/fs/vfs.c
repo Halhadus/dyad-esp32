@@ -3,6 +3,8 @@
 #include <dyad/vfs.h>
 #include <dyad/proc.h>
 #include <dyad/mm.h>
+#include <dyad/sched.h>
+#include <dyad/time.h>
 #ifndef HOST_TEST
 #include <dyad/rgroup.h>
 #endif
@@ -548,12 +550,12 @@ static ssize_t pipe_read(struct vfs_file *f, void *buf, size_t n)
     if (!n) return 0;
     if (!pb || !buf) return -EINVAL;
     uint32_t fl = spin_lock_irqsave(&pb->lock);
-    size_t got = 0;
-    uint8_t *d = buf;
-    while (got < n && pb->head != pb->tail) {
-        d[got++] = pb->data[pb->tail & 255u];
-        pb->tail++;
-    }
+    size_t got = MIN(n, (size_t)(pb->head - pb->tail));
+    size_t off = pb->tail % sizeof(pb->data);
+    size_t first = MIN(got, sizeof(pb->data) - off);
+    memcpy(buf, pb->data + off, first);
+    if (got > first) memcpy((uint8_t *)buf + first, pb->data, got - first);
+    pb->tail += (uint32_t)got;
     int writers = pb->writers;
     spin_unlock_irqrestore(&pb->lock, fl);
     if (got == 0 && writers > 0) return -EAGAIN;
@@ -567,12 +569,12 @@ static ssize_t pipe_write(struct vfs_file *f, const void *buf, size_t n)
     if (!pb || !buf) return -EINVAL;
     uint32_t fl = spin_lock_irqsave(&pb->lock);
     if (pb->readers <= 0) { spin_unlock_irqrestore(&pb->lock, fl); return -EPIPE; }
-    size_t put = 0;
-    const uint8_t *s = buf;
-    while (put < n && (pb->head - pb->tail) < 256u) {
-        pb->data[pb->head & 255u] = s[put++];
-        pb->head++;
-    }
+    size_t put = MIN(n, sizeof(pb->data) - (size_t)(pb->head - pb->tail));
+    size_t off = pb->head % sizeof(pb->data);
+    size_t first = MIN(put, sizeof(pb->data) - off);
+    memcpy(pb->data + off, buf, first);
+    if (put > first) memcpy(pb->data, (const uint8_t *)buf + first, put - first);
+    pb->head += (uint32_t)put;
     spin_unlock_irqrestore(&pb->lock, fl);
     return put ? (ssize_t)put : -EAGAIN;
 }
@@ -591,8 +593,25 @@ static int pipe_close(struct vfs_file *f)
     return 0;
 }
 
+static int pipe_poll(struct vfs_file *f, int events)
+{
+    struct vfs_pipe_buf *pb = f->priv;
+    uint32_t fl = spin_lock_irqsave(&pb->lock);
+    int ready = 0;
+    if ((f->flags & DYAD_O_ACCMODE) == DYAD_O_RDONLY) {
+        if (pb->head != pb->tail) ready |= events & DYAD_POLLIN;
+        if (!pb->writers) ready |= DYAD_POLLHUP;
+    } else if (!pb->readers) {
+        ready = DYAD_POLLERR;
+    } else if (pb->head - pb->tail < sizeof(pb->data)) {
+        ready = events & DYAD_POLLOUT;
+    }
+    spin_unlock_irqrestore(&pb->lock, fl);
+    return ready;
+}
+
 static const struct vfs_ops pipe_ops = {
-    .read = pipe_read, .write = pipe_write, .close = pipe_close
+    .read = pipe_read, .write = pipe_write, .close = pipe_close, .poll = pipe_poll
 };
 
 int XIP_TEXT vfs_pipe(int fds[2])
@@ -700,8 +719,33 @@ out:
 
 int vfs_poll(struct dyad_pollfd *pfds, int n, int timeout_ms)
 {
-    (void)pfds; (void)n; (void)timeout_ms;
-    return -ENOSYS;
+    if (n < 0 || n > CONFIG_MAX_FDS || (n && !pfds)) return -EINVAL;
+    ktime_t deadline = timeout_ms > 0 ? ktime_get_us() + (ktime_t)timeout_ms * 1000 : 0;
+    for (;;) {
+        int ready = 0;
+        for (int i = 0; i < n; i++) {
+            struct dyad_pollfd *pfd = &pfds[i];
+            pfd->revents = 0;
+            if (pfd->fd < 0) continue;
+            struct vfs_file *f = vfs_get_file(pfd->fd);
+            if (!f) {
+                pfd->revents = DYAD_POLLERR;
+            } else {
+                int events = pfd->events & (DYAD_POLLIN | DYAD_POLLOUT);
+                if ((f->flags & DYAD_O_ACCMODE) == DYAD_O_RDONLY) events &= ~DYAD_POLLOUT;
+                if ((f->flags & DYAD_O_ACCMODE) == DYAD_O_WRONLY) events &= ~DYAD_POLLIN;
+                int result = f->ops->poll ? f->ops->poll(f, events) : events;
+                pfd->revents = (int16_t)(result < 0 ? DYAD_POLLERR : result);
+                vfs_put_file(f);
+            }
+            if (pfd->revents) ready++;
+        }
+        if (ready || timeout_ms == 0) return ready;
+        if (proc_exiting(proc_current())) return -EINTR;
+        ktime_t delay = deadline ? deadline - ktime_get_us() : 1000;
+        if (delay <= 0) return 0;
+        sched_sleep_us(MIN(delay, 1000));
+    }
 }
 
 int XIP_TEXT vfs_chdir(const char *path)

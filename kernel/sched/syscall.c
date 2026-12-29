@@ -556,11 +556,19 @@ int syscall_dispatch(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3,
     case SYS_pipe:      rc = user_ptr_valid((void *)a1, 2 * sizeof(int), true) ? vfs_pipe((int *)a1) : -EFAULT; break;
     case SYS_mkfifo:    { char p[96]; int pr = copy_str_from_user(p, (const char *)a1, sizeof(p)); rc = pr < 0 ? pr : vfs_mkfifo(p); break; }
     case SYS_flock:     rc = vfs_flock((int)a1, (int)a2); break;
-    case SYS_poll:
-        if ((int)a2 < 0 || (int)a2 > 32) { rc = -EINVAL; break; }
-        if ((int)a2 > 0 && !user_ptr_valid((void *)a1, (size_t)a2 * sizeof(struct dyad_pollfd), true)) { rc = -EFAULT; break; }
-        rc = vfs_poll((struct dyad_pollfd *)a1, (int)a2, (int)a3);
+    case SYS_poll: {
+        struct dyad_pollfd pfds[CONFIG_MAX_FDS];
+        if (a2 > ARRAY_SIZE(pfds)) { rc = -EINVAL; break; }
+        size_t len = a2 * sizeof(pfds[0]);
+        if (len && !user_ptr_valid((void *)a1, len, true)) { rc = -EFAULT; break; }
+        if (len) memcpy(pfds, (const void *)a1, len);
+        rc = vfs_poll(pfds, (int)a2, (int)a3);
+        if (rc >= 0 && len) {
+            if (!user_ptr_valid((void *)a1, len, true)) { rc = -EFAULT; break; }
+            memcpy((void *)a1, pfds, len);
+        }
         break;
+    }
     case SYS_chdir:     { char p[96]; int pr = copy_str_from_user(p, (const char *)a1, sizeof(p)); rc = pr < 0 ? pr : vfs_chdir(p); break; }
     case SYS_getcwd:    rc = user_ptr_valid((void *)a1, a2, true) ? vfs_getcwd((char *)a1, a2) : -EFAULT; break;
     case SYS_ftruncate: rc = vfs_ftruncate((int)a1, (off_t)(int32_t)a2); break;

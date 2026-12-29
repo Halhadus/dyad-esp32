@@ -338,7 +338,13 @@ static ssize_t usb_write(void *priv, struct vfs_file *f, const void *buf, size_t
     return usb_otg_write(buf, len);
 }
 
-static const struct dev_ops usb_ops = { .ioctl = usb_ioctl, .read = usb_read, .write = usb_write };
+static int usb_poll(void *priv, struct vfs_file *f, int events)
+{
+    (void)priv; (void)f;
+    return usb_otg_events(events);
+}
+
+static const struct dev_ops usb_ops = { .ioctl = usb_ioctl, .read = usb_read, .write = usb_write, .poll = usb_poll };
 
 static int tty_dev_init(void)
 {

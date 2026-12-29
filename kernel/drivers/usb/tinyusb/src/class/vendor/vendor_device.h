@@ -131,6 +131,11 @@ TU_ATTR_WEAK void tud_vendor_tx_cb(uint8_t itf, uint32_t sent_bytes);
 //--------------------------------------------------------------------+
 // Internal Class Driver API
 //--------------------------------------------------------------------+
+#if defined(CFG_TUD_VENDOR_EXTERNAL_FIFO) && CFG_TUD_VENDOR_EXTERNAL_FIFO
+// Set the first interface's FIFO storage before device initialization.
+// Pass NULL for both pointers to use the built-in FIFOs.
+void vendord_set_fifos(uint8_t* rx, uint16_t rx_size, uint8_t* tx, uint16_t tx_size);
+#endif
 void     vendord_init(void);
 bool     vendord_deinit(void);
 void     vendord_reset(uint8_t rhport);

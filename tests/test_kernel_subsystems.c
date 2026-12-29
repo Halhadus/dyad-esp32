@@ -669,6 +669,12 @@ static void test_ipc(void)
     struct ipc_iovec iov[2] = { { "xy", 2 }, { "zw", 2 } };
     assert(ipc_mq_sendv(mq, iov, 2, 5, -1) == 4);
     assert(ipc_mq_recv(mq, tmp, sizeof(tmp), &prio, -1) == 4 && memcmp(tmp, "xyzw", 4) == 0);
+    assert(ipc_mq_send(mq, "old", 3, 1, -1) == 3);
+    assert(ipc_mq_recv(mq, tmp, sizeof(tmp), &prio, -1) == 2 && !memcmp(tmp, "lo", 2));
+    assert(ipc_mq_send(mq, "new", 3, 1, -1) == 3);
+    assert(ipc_mq_recv(mq, tmp, sizeof(tmp), &prio, -1) == 3 && !memcmp(tmp, "old", 3));
+    assert(ipc_mq_recv(mq, tmp, sizeof(tmp), &prio, -1) == 3 && !memcmp(tmp, "new", 3));
+    assert(ipc_mq_open("cmdq", 2) == mq);
     assert(ipc_mq_close(mq) == 0);
 
     int shm = ipc_shm_create("shared0", 128, MEM_INTERNAL);

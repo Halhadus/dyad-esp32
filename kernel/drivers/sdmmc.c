@@ -5,6 +5,7 @@
 #include <dyad/power.h>
 #include <dyad/time.h>
 #include <dyad/sync.h>
+#include <dyad/sched.h>
 #include <uapi/dyad/ioctl.h>
 #include "../arch/xtensa/regs.h"
 
@@ -20,7 +21,7 @@ static struct idmac_desc sd_descs[8] __aligned(16) DRAM_ATTR;
 static struct dyad_sdmmc_info sd_info = { .block_size = 512u };
 static bool sd_use_dma = false;
 static bool sd_blk_registered = false;
-static spinlock_t sd_lock = SPINLOCK_INIT;
+static struct mutex sd_lock;
 
 static int sdmmc_send_cmd(uint32_t cmd_idx, uint32_t flags, uint32_t arg, uint32_t resp[4], uint32_t *rint_out)
 {
@@ -48,26 +49,35 @@ extern void cache_sync_range(void *addr, size_t len, int flags);
 
 #define SD_CACHE_WB_D  1
 #define SD_CACHE_INV_D 4
+#define SD_DESC_BYTES 1024u
+#define SD_DATA_ERRORS (BIT(7) | BIT(9) | BIT(10) | BIT(11) | BIT(13) | BIT(15))
+#define SD_IDMAC_ERRORS (BIT(2) | BIT(4) | BIT(5))
 
 static int sdmmc_data_xfer(bool write, uint32_t lba, uint32_t count, void *buf)
 {
     if (!buf || !count) return -EINVAL;
     if ((uint64_t)count * 512u > UINT32_MAX) return -EOVERFLOW;
     size_t bytes = (size_t)count * 512u;
-    uint32_t fl = spin_lock_irqsave(&sd_lock);
-    bool using_dma = sd_use_dma && count <= 8u && ((uintptr_t)buf & 3u) == 0;
+    mutex_lock(&sd_lock);
+    uintptr_t addr = (uintptr_t)buf;
+    bool using_dma = sd_use_dma && bytes <= ARRAY_SIZE(sd_descs) * SD_DESC_BYTES &&
+                     (addr & 3u) == 0 && addr >= S3_DMA_DRAM_LOW && addr < S3_DMA_DRAM_HIGH &&
+                     bytes <= S3_DMA_DRAM_HIGH - addr;
     uint32_t arg = (sd_info.card_type == 1u) ? (lba * 512u) : lba;
     pm_runtime_get(DYAD_PM_SDMMC);
     REG_WRITE(SDMMC_BLKSIZ_REG, 512u);
     REG_WRITE(SDMMC_BYTCNT_REG, (uint32_t)bytes);
     if (using_dma) {
-        for (uint32_t i = 0; i < count; i++) {
-            sd_descs[i].des0 = BIT(31) | BIT(4) | (i == 0 ? BIT(3) : 0u) | (i == count - 1 ? BIT(2) : 0u);
-            sd_descs[i].des1 = 512u;
-            sd_descs[i].des2 = (uint32_t)((uintptr_t)buf + i * 512u);
-            sd_descs[i].des3 = (i == count - 1) ? 0u : (uint32_t)(uintptr_t)&sd_descs[i + 1];
+        size_t descriptors = (bytes + SD_DESC_BYTES - 1u) / SD_DESC_BYTES;
+        for (size_t i = 0; i < descriptors; i++) {
+            size_t off = i * SD_DESC_BYTES;
+            bool last = i + 1u == descriptors;
+            sd_descs[i].des0 = BIT(31) | BIT(4) | (i == 0 ? BIT(3) : 0u) | (last ? BIT(2) : 0u);
+            sd_descs[i].des1 = (uint32_t)MIN(bytes - off, SD_DESC_BYTES);
+            sd_descs[i].des2 = (uint32_t)((uintptr_t)buf + off);
+            sd_descs[i].des3 = last ? 0u : (uint32_t)(uintptr_t)&sd_descs[i + 1];
         }
-        cache_sync_range(sd_descs, sizeof(sd_descs), SD_CACHE_WB_D);
+        cache_sync_range(sd_descs, descriptors * sizeof(sd_descs[0]), SD_CACHE_WB_D);
         cache_sync_range(buf, bytes, write ? SD_CACHE_WB_D : (SD_CACHE_WB_D | SD_CACHE_INV_D));
         REG_WRITE(SDMMC_IDSTS_REG, 0xffffffffu);
         REG_WRITE(SDMMC_DBADDR_REG, (uint32_t)(uintptr_t)&sd_descs[0]);
@@ -83,38 +93,56 @@ static int sdmmc_data_xfer(bool write, uint32_t lba, uint32_t count, void *buf)
     int r = sdmmc_send_cmd(cmd, flags, arg, resp, &rint);
     if (r == 0 && using_dma) {
         uint32_t spins = 500000u;
-        while (!(REG_READ(SDMMC_RINTSTS_REG) & BIT(3)) && --spins) { } /* DTO */
-        uint32_t idsts = REG_READ(SDMMC_IDSTS_REG);
-        REG_WRITE(SDMMC_IDSTS_REG, idsts);
-        if (!spins || (idsts & (BIT(2) | BIT(4) | BIT(5)))) r = -EIO;
-        else if (!write) cache_sync_range(buf, bytes, SD_CACHE_INV_D);
-    } else if (r == 0 && !using_dma) {
-        uint32_t *w = buf;
+        uint32_t done = write ? BIT(0) : BIT(1); /* IDMAC transmit or receive complete */
+        for (; spins; spins--) {
+            uint32_t raw = REG_READ(SDMMC_RINTSTS_REG);
+            uint32_t idsts = REG_READ(SDMMC_IDSTS_REG);
+            if ((raw & SD_DATA_ERRORS) || (idsts & SD_IDMAC_ERRORS)) { r = -EIO; break; }
+            if ((raw & BIT(3)) && (idsts & done)) break;
+        }
+        if (!spins) r = -ETIMEDOUT;
+    } else if (r == 0) {
+        uint8_t *data = buf;
         size_t words = bytes / 4u;
         size_t i = 0;
         uint32_t spins = 500000u;
         while (i < words && --spins) {
             uint32_t rsts = REG_READ(SDMMC_RINTSTS_REG);
+            if (rsts & SD_DATA_ERRORS) { r = -EIO; break; }
             if (write && (rsts & BIT(4))) { /* TXDR */
-                REG_WRITE(SDMMC_DATA_REG, w[i++]);
+                uint32_t word;
+                memcpy(&word, data + i++ * sizeof(word), sizeof(word));
+                REG_WRITE(SDMMC_DATA_REG, word);
                 REG_WRITE(SDMMC_RINTSTS_REG, BIT(4));
             } else if (!write && (rsts & BIT(5))) { /* RXDR */
-                w[i++] = REG_READ(SDMMC_DATA_REG);
+                uint32_t word = REG_READ(SDMMC_DATA_REG);
+                memcpy(data + i++ * sizeof(word), &word, sizeof(word));
                 REG_WRITE(SDMMC_RINTSTS_REG, BIT(5));
-            } else if (rsts & (BIT(1) | BIT(7) | BIT(9) | BIT(13))) {
-                r = -EIO;
-                break;
             }
         }
         if (r == 0 && i < words) r = -ETIMEDOUT;
         if (r == 0) {
             spins = 200000u;
-            while (!(REG_READ(SDMMC_RINTSTS_REG) & BIT(3)) && --spins) { } /* DTO */
-            if (!spins) r = -ETIMEDOUT;
+            uint32_t raw;
+            do { raw = REG_READ(SDMMC_RINTSTS_REG); }
+            while (!(raw & (BIT(3) | SD_DATA_ERRORS)) && --spins);
+            if (raw & SD_DATA_ERRORS) r = -EIO;
+            else if (!spins) r = -ETIMEDOUT;
         }
     }
+    if (using_dma) {
+        REG_CLR_BIT(SDMMC_CTRL_REG, BIT(25));
+        REG_CLR_BIT(SDMMC_BMOD_REG, BIT(7) | BIT(1));
+        if (r < 0) {
+            REG_SET_BIT(SDMMC_CTRL_REG, BIT(1) | BIT(2)); /* FIFO and DMA reset */
+            uint32_t spins = 100000u;
+            while ((REG_READ(SDMMC_CTRL_REG) & (BIT(1) | BIT(2))) && --spins) { }
+        }
+        REG_WRITE(SDMMC_IDSTS_REG, 0xffffffffu);
+        if (!write) cache_sync_range(buf, bytes, SD_CACHE_INV_D);
+    }
     pm_runtime_put(DYAD_PM_SDMMC);
-    spin_unlock_irqrestore(&sd_lock, fl);
+    mutex_unlock(&sd_lock);
     return r;
 }
 
@@ -148,7 +176,7 @@ static int sdmmc_update_clk(void)
 
 static int sdmmc_card_init(struct dyad_sdmmc_info *out)
 {
-    uint32_t fl = spin_lock_irqsave(&sd_lock);
+    mutex_lock(&sd_lock);
     pm_runtime_get(DYAD_PM_SDMMC);
     REG_SET_BIT(SYSTEM_PERIP_CLK_EN1_REG, SYSTEM_CLK_EN_SDIO_HOST);
     REG_CLR_BIT(SYSTEM_PERIP_RST_EN1_REG, SYSTEM_CLK_EN_SDIO_HOST);
@@ -156,12 +184,17 @@ static int sdmmc_card_init(struct dyad_sdmmc_info *out)
     REG_WRITE(SDMMC_CTRL_REG, BIT(0) | BIT(1) | BIT(2));
     uint32_t rst_spins = 100000u;
     while ((REG_READ(SDMMC_CTRL_REG) & (BIT(0) | BIT(1) | BIT(2))) && --rst_spins) { }
+    if (!rst_spins) {
+        pm_runtime_put(DYAD_PM_SDMMC);
+        mutex_unlock(&sd_lock);
+        return -ETIMEDOUT;
+    }
     udelay(100);
     sd_info.inserted = (REG_READ(SDMMC_CDETECT_REG) & 1u) == 0u ? 1u : 0u;
     if (!sd_info.inserted) {
         pm_runtime_put(DYAD_PM_SDMMC);
         if (out) *out = sd_info;
-        spin_unlock_irqrestore(&sd_lock, fl);
+        mutex_unlock(&sd_lock);
         return -ENODEV;
     }
     uint32_t resp[4] = {0}, rint = 0;
@@ -170,7 +203,8 @@ static int sdmmc_card_init(struct dyad_sdmmc_info *out)
     bool sdhc = (r8 == 0 && (resp[0] & 0xffu) == 0xaau);
     sd_info.card_type = sdhc ? 2u : 1u;                                /* 1=SDSC, 2=SDHC */
     bool card_ready = false;
-    for (int i = 0; i < 1000; i++) {
+    ktime_t deadline = ktime_get_us() + 1000000;
+    do {
         if (sdmmc_send_cmd(55u, BIT(6), 0u, resp, &rint) == 0) {
             if (sdmmc_send_cmd(41u, BIT(6), sdhc ? 0x40ff8000u : 0x00ff8000u, resp, &rint) == 0 &&
                 (resp[0] & BIT(31))) {
@@ -178,11 +212,11 @@ static int sdmmc_card_init(struct dyad_sdmmc_info *out)
                 break;
             }
         }
-        udelay(1000);
-    }
+        sched_sleep_us(1000);
+    } while (ktime_get_us() < deadline);
     if (!card_ready) {
         pm_runtime_put(DYAD_PM_SDMMC);
-        spin_unlock_irqrestore(&sd_lock, fl);
+        mutex_unlock(&sd_lock);
         return -ETIMEDOUT;
     }
     (void)sdmmc_send_cmd(2u, BIT(6) | BIT(7), 0u, resp, &rint);        /* CMD2 ALL_SEND_CID */
@@ -209,7 +243,7 @@ static int sdmmc_card_init(struct dyad_sdmmc_info *out)
     if (need_reg) sd_blk_registered = true;
     pm_runtime_put(DYAD_PM_SDMMC);
     if (out) *out = sd_info;
-    spin_unlock_irqrestore(&sd_lock, fl);
+    mutex_unlock(&sd_lock);
     if (need_reg)
         (void)blk_register("sd0", 512u, cap_blks, &sd_blk_ops, NULL, false);
     return 0;
@@ -221,20 +255,27 @@ static XIP_TEXT int sdmmc_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, vo
     if (cmd == DYAD_SDMMC_CFG && arg) {
         const struct dyad_sdmmc_cfg *c = arg;
         if (c->slot > 1 || (c->width != 1 && c->width != 4 && c->width != 8)) return -EINVAL;
-        uint32_t fl = spin_lock_irqsave(&sd_lock);
+        mutex_lock(&sd_lock);
         pm_runtime_get(DYAD_PM_SDMMC);
         REG_SET_BIT(SYSTEM_PERIP_CLK_EN1_REG, SYSTEM_CLK_EN_SDIO_HOST);
         REG_CLR_BIT(SYSTEM_PERIP_RST_EN1_REG, SYSTEM_CLK_EN_SDIO_HOST);
         REG_WRITE(SDMMC_CLKENA_REG, 0u);
-        (void)sdmmc_update_clk();
+        int ur = sdmmc_update_clk();
+        if (ur < 0) {
+            pm_runtime_put(DYAD_PM_SDMMC);
+            mutex_unlock(&sd_lock);
+            return ur;
+        }
         REG_WRITE(SDMMC_CLKDIV_REG, c->clk_div ? c->clk_div : 4u);
         REG_WRITE(SDMMC_CTYPE_REG, c->width == 8 ? BIT(16) : (c->width == 4 ? 1u : 0u));
         REG_WRITE(SDMMC_CLKENA_REG, 1u);
-        int ur = sdmmc_update_clk();
-        sd_use_dma = (c->dma_en != 0);
-        sd_info.bus_width = c->width;
+        ur = sdmmc_update_clk();
+        if (ur == 0) {
+            sd_use_dma = (c->dma_en != 0);
+            sd_info.bus_width = c->width;
+        }
         pm_runtime_put(DYAD_PM_SDMMC);
-        spin_unlock_irqrestore(&sd_lock, fl);
+        mutex_unlock(&sd_lock);
         return ur;
     }
     if (cmd == DYAD_SDMMC_CMD && arg) {
@@ -248,19 +289,19 @@ static XIP_TEXT int sdmmc_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, vo
             bool wr = (m->arg & BIT(31)) != 0u;
             if (sdio_cmd52_pack(fn, reg, val, wr, &carg) < 0) return -EINVAL;
         }
-        uint32_t fl = spin_lock_irqsave(&sd_lock);
+        mutex_lock(&sd_lock);
         pm_runtime_get(DYAD_PM_SDMMC);
         int r = sdmmc_send_cmd(m->cmd & 0x3fu, m->cmd & ~0x3fu, carg, m->resp, &m->rintsts);
         pm_runtime_put(DYAD_PM_SDMMC);
-        spin_unlock_irqrestore(&sd_lock, fl);
+        mutex_unlock(&sd_lock);
         return r;
     }
     if (cmd == DYAD_SDMMC_INIT && arg) return sdmmc_card_init(arg);
     if (cmd == DYAD_SDMMC_INFO && arg) {
         extern int sd_geom_validate(const void *g);
-        uint32_t fl = spin_lock_irqsave(&sd_lock);
+        mutex_lock(&sd_lock);
         struct dyad_sdmmc_info snap = sd_info;
-        spin_unlock_irqrestore(&sd_lock, fl);
+        mutex_unlock(&sd_lock);
         struct { uint64_t cap; uint32_t bsz, eblk; uint8_t width, is_mmc, wp, cd; } geom = {
             .cap = (uint64_t)snap.capacity_blocks * (snap.block_size ? snap.block_size : 512u),
             .bsz = snap.block_size ? snap.block_size : 512u,
@@ -280,10 +321,14 @@ static ssize_t sdmmc_read(void *priv, struct vfs_file *f, void *buf, size_t n)
     (void)priv;
     if (!buf) return -EINVAL;
     if (f->pos > 0) return 0;
+    mutex_lock(&sd_lock);
+    struct dyad_sdmmc_info info = sd_info;
+    bool dma = sd_use_dma;
+    mutex_unlock(&sd_lock);
     int len = snprintf(buf, n, "inserted=%u type=%u rca=0x%x width=%u dma=%u blocks=%u\n",
-                       (unsigned)sd_info.inserted, (unsigned)sd_info.card_type,
-                       (unsigned)sd_info.rca, (unsigned)sd_info.bus_width,
-                       sd_use_dma ? 1u : 0u, (unsigned)sd_info.capacity_blocks);
+                       (unsigned)info.inserted, (unsigned)info.card_type,
+                       (unsigned)info.rca, (unsigned)info.bus_width,
+                       dma ? 1u : 0u, (unsigned)info.capacity_blocks);
     if (len < 0) return 0;
     len = (int)MIN((size_t)len, n ? n - 1 : 0);
     f->pos += len;
@@ -291,5 +336,9 @@ static ssize_t sdmmc_read(void *priv, struct vfs_file *f, void *buf, size_t n)
 }
 
 static const struct dev_ops sdmmc_ops = { .read = sdmmc_read, .ioctl = sdmmc_ioctl };
-static int sdmmc_dev_init(void) { return dev_register("sdmmc", &sdmmc_ops, NULL, DEV_F_LOCAL_ONLY); }
+static int sdmmc_dev_init(void)
+{
+    mutex_init(&sd_lock);
+    return dev_register("sdmmc", &sdmmc_ops, NULL, DEV_F_LOCAL_ONLY);
+}
 driver_initcall(sdmmc_dev_init);

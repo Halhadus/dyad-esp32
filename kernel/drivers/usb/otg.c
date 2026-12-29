@@ -18,15 +18,19 @@
 #define USB_PHY_OTG BIT(19)
 #define MSC_BLOCK_SIZE 512u
 #define MSC_BLOCKS 64u
+#define VENDOR_RX_FIFO_SIZE 4096u
+#define VENDOR_TX_FIFO_SIZE 1024u
 
 extern int ets_efuse_usb_module_disabled(void);
 static spinlock_t usb_lock = SPINLOCK_INIT;
 static struct dyad_usb_state state;
 static volatile uint8_t active_mode;
-static volatile bool otg_ready = false;
+static bool otg_ready;
+static volatile bool otg_switching;
 static uint8_t hid_rx[4][64];
 static unsigned hid_head, hid_count;
 static uint8_t *disk;
+static uint8_t *vendor_fifo;
 static bool disk_ejected;
 
 static const uint8_t hid_report[] = { TUD_HID_REPORT_DESC_GENERIC_INOUT(64) };
@@ -238,10 +242,18 @@ static void phy_select_otg(bool enabled)
     udelay(100);
 }
 
-extern uint32_t usb_otg_get_role(void);
-static volatile uint32_t otg_polling = 0;
+bool usb_otg_active(void)
+{
+    return otg_switching || active_mode != DYAD_USB_MODE_CDC || usb_otg_get_role() == DYAD_USB_ROLE_HOST;
+}
 
-bool usb_otg_active(void) { return active_mode != DYAD_USB_MODE_CDC || usb_otg_get_role() == DYAD_USB_ROLE_HOST; }
+static void vendor_free_fifo(void)
+{
+    if (!vendor_fifo) return;
+    vendord_set_fifos(NULL, 0, NULL, 0);
+    kfree(vendor_fifo);
+    vendor_fifo = NULL;
+}
 
 int usb_otg_set_mode(uint32_t mode)
 {
@@ -257,56 +269,109 @@ int usb_otg_set_mode(uint32_t mode)
     }
     uint32_t irq = spin_lock_irqsave(&usb_lock);
     int rc = 0;
+    if (otg_switching || (mode != DYAD_USB_MODE_CDC && usb_otg_get_role() == DYAD_USB_ROLE_HOST)) {
+        rc = -EBUSY;
+        goto out;
+    }
     if (mode == active_mode) goto out;
     bool was_active = otg_ready;
+    otg_switching = true;
     otg_ready = false;
     active_mode = (uint8_t)mode;
-    memset(&state, 0, sizeof(state));
-    state.mode = (uint8_t)mode;
-    hid_head = hid_count = 0;
-    disk_ejected = false;
     spin_unlock_irqrestore(&usb_lock, irq);
-
-    /* Wait for any in-flight usb_otg_poll() on the other core to finish before teardown */
-    uint32_t wait_spin = 100000u;
-    while (__atomic_load_n(&otg_polling, __ATOMIC_ACQUIRE) && wait_spin--) {
-        arch_cpu_relax();
-    }
 
     if (was_active) {
         tud_disconnect();
         tud_deinit(0);
         phy_select_otg(false);
+        vendor_free_fifo();
+    }
+    if (mode == DYAD_USB_MODE_VENDOR) {
+        vendor_fifo = kmalloc(VENDOR_RX_FIFO_SIZE + VENDOR_TX_FIFO_SIZE, MEM_INTERNAL | MEM_KERNEL);
+        if (vendor_fifo) vendord_set_fifos(vendor_fifo, VENDOR_RX_FIFO_SIZE,
+                                           vendor_fifo + VENDOR_RX_FIFO_SIZE, VENDOR_TX_FIFO_SIZE);
     }
     if (mode != DYAD_USB_MODE_CDC) {
         phy_select_otg(true);
         tusb_rhport_init_t init = { .role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_FULL };
         if ((DWC2->gsnpsid & 0xffff0000u) != 0x4f540000u || !tud_rhport_init(0, &init)) {
+            if (tud_inited()) tud_deinit(0);
             phy_select_otg(false);
-            irq = spin_lock_irqsave(&usb_lock);
-            active_mode = DYAD_USB_MODE_CDC;
+            vendor_free_fifo();
+            mode = DYAD_USB_MODE_CDC;
             rc = -ENODEV;
-            goto out;
         }
-        irq = spin_lock_irqsave(&usb_lock);
-        otg_ready = true;
-        spin_unlock_irqrestore(&usb_lock, irq);
     }
-    return 0;
+    irq = spin_lock_irqsave(&usb_lock);
+    active_mode = (uint8_t)mode;
+    memset(&state, 0, sizeof(state));
+    state.mode = (uint8_t)mode;
+    hid_head = hid_count = 0;
+    disk_ejected = false;
+    otg_ready = mode != DYAD_USB_MODE_CDC;
+    otg_switching = false;
 out:
     spin_unlock_irqrestore(&usb_lock, irq);
     return rc;
 }
 
-void usb_otg_poll(void)
+int usb_otg_set_role(uint32_t role)
+{
+    if (role != DYAD_USB_ROLE_HOST && role != DYAD_USB_ROLE_DEVICE) return -EINVAL;
+    uint32_t irq = spin_lock_irqsave(&usb_lock);
+    if (otg_switching || (role == DYAD_USB_ROLE_HOST && otg_ready)) {
+        spin_unlock_irqrestore(&usb_lock, irq);
+        return -EBUSY;
+    }
+    if (role == usb_otg_get_role()) {
+        spin_unlock_irqrestore(&usb_lock, irq);
+        return 0;
+    }
+    otg_switching = true;
+    spin_unlock_irqrestore(&usb_lock, irq);
+
+    int rc = 0;
+    if (role == DYAD_USB_ROLE_HOST) rc = usb_host_init_mode();
+    else usb_host_stop_mode();
+
+    irq = spin_lock_irqsave(&usb_lock);
+    otg_switching = false;
+    spin_unlock_irqrestore(&usb_lock, irq);
+    return rc;
+}
+
+static void usb_otg_poll_locked(void)
 {
     if (!otg_ready) return;
-    if (!arch_cas32(&otg_polling, 0, 1)) return;
+    uint32_t pending = DWC2->gintsts & DWC2->gintmsk;
+    if (pending) dcd_int_handler(0);
+    if (pending || tud_task_event_ready()) tud_task_ext(0, false);
+}
+
+void usb_otg_poll(void)
+{
+    if (active_mode == DYAD_USB_MODE_CDC) return;
     uint32_t irq = spin_lock_irqsave(&usb_lock);
-    if (otg_ready && (DWC2->gintsts & DWC2->gintmsk)) dcd_int_handler(0);
-    if (otg_ready) tud_task_ext(0, false);
+    usb_otg_poll_locked();
     spin_unlock_irqrestore(&usb_lock, irq);
-    __atomic_store_n(&otg_polling, 0, __ATOMIC_RELEASE);
+}
+
+int usb_otg_events(int events)
+{
+    uint32_t irq = spin_lock_irqsave(&usb_lock);
+    usb_otg_poll_locked();
+    int ready = 0;
+    if (otg_ready && tud_mounted()) {
+        if (active_mode == DYAD_USB_MODE_VENDOR) {
+            if (tud_vendor_available()) ready |= events & DYAD_POLLIN;
+            if (tud_vendor_write_available()) ready |= events & DYAD_POLLOUT;
+        } else if (active_mode == DYAD_USB_MODE_HID) {
+            if (hid_count) ready |= events & DYAD_POLLIN;
+            if (tud_hid_ready()) ready |= events & DYAD_POLLOUT;
+        }
+    }
+    spin_unlock_irqrestore(&usb_lock, irq);
+    return ready;
 }
 
 bool usb_otg_state(struct dyad_usb_state *out)
@@ -314,10 +379,13 @@ bool usb_otg_state(struct dyad_usb_state *out)
     uint32_t irq = spin_lock_irqsave(&usb_lock);
     bool active = usb_otg_active();
     if (active) {
-        *out = state;
-        out->host_connected = tud_mounted();
-        out->suspended = tud_suspended();
-        out->vbus_present = tud_connected();
+        *out = (struct dyad_usb_state){ .mode = active_mode };
+        if (otg_ready) {
+            *out = state;
+            out->host_connected = tud_mounted();
+            out->suspended = tud_suspended();
+            out->vbus_present = tud_connected();
+        }
     }
     spin_unlock_irqrestore(&usb_lock, irq);
     return active;
@@ -329,9 +397,10 @@ ssize_t usb_otg_read(void *buf, size_t len)
     if (!buf) return -EINVAL;
     uint32_t irq = spin_lock_irqsave(&usb_lock);
     ssize_t rc = -EOPNOTSUPP;
-    if (usb_otg_active() && !tud_mounted()) rc = -ENODEV;
+    if (active_mode == DYAD_USB_MODE_VENDOR) usb_otg_poll_locked();
+    if (usb_otg_active() && (!otg_ready || !tud_mounted())) rc = -ENODEV;
     else if (active_mode == DYAD_USB_MODE_VENDOR) {
-        rc = (ssize_t)tud_vendor_read(buf, MIN(len, 256u));
+        rc = (ssize_t)tud_vendor_read(buf, MIN(len, VENDOR_RX_FIFO_SIZE));
         if (rc > 0) state.rx_bytes += (uint64_t)rc;
         else rc = -EAGAIN;
     } else if (active_mode == DYAD_USB_MODE_HID) {
@@ -356,9 +425,10 @@ ssize_t usb_otg_write(const void *buf, size_t len)
     if (!buf) return -EINVAL;
     uint32_t irq = spin_lock_irqsave(&usb_lock);
     ssize_t rc = -EOPNOTSUPP;
-    if (usb_otg_active() && !tud_mounted()) rc = -ENODEV;
+    if (active_mode == DYAD_USB_MODE_VENDOR) usb_otg_poll_locked();
+    if (usb_otg_active() && (!otg_ready || !tud_mounted())) rc = -ENODEV;
     else if (active_mode == DYAD_USB_MODE_VENDOR) {
-        rc = tud_vendor_write(buf, MIN(len, 256u));
+        rc = tud_vendor_write(buf, MIN(len, VENDOR_TX_FIFO_SIZE));
         tud_vendor_write_flush();
         if (rc == 0) rc = -EAGAIN;
     } else if (active_mode == DYAD_USB_MODE_HID) {

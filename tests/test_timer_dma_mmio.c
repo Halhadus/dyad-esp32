@@ -140,9 +140,12 @@ static void test_dma(void)
     out_descs[0][0].ctrl = GDMA_DESC_OWNER;
     pm_held_mask = BIT(0);
     pm_refs[DYAD_PM_GDMA] = 1;
+    *reg(GDMA_OUT_PERI_SEL(0)) = GDMA_PERI_SHA;
+    *reg(GDMA_OUT_INT_ENA(0)) = BIT(3);
     *reg(GDMA_OUT_INT_RAW(0)) = BIT(3);
     assert(gdma_periph_wait(0, false, true) == 0);
     assert(read_reg(GDMA_OUT_INT_RAW(0)) == 0 && pm_refs[DYAD_PM_GDMA] == 0);
+    assert(read_reg(GDMA_OUT_PERI_SEL(0)) == 0x3f && read_reg(GDMA_OUT_INT_ENA(0)) == 0);
 
     *reg(GDMA_OUT_INT_RAW(0)) = BIT(3) | BIT(2);
     assert(gdma_periph_wait(0, false, true) == -EIO);

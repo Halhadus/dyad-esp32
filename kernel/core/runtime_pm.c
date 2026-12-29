@@ -127,13 +127,12 @@ void pm_runtime_poll(void)
     uint32_t irq = spin_lock_irqsave(&rpm_lock);
     for (unsigned i = 0; i < ARRAY_SIZE(units); i++) {
         struct pm_unit *u = &units[i];
-        if (u->refs || u->policy == DYAD_PM_ON || now - u->last_used < autosuspend_ms * 1000LL) continue;
-        if (u->enabled) {
-            REG_CLR_BIT(u->clock, u->mask);
-            memw();
-            u->enabled = false;
-            u->suspends++;
-        }
+        if (!u->enabled || u->refs || u->policy == DYAD_PM_ON ||
+            now - u->last_used < autosuspend_ms * 1000LL) continue;
+        REG_CLR_BIT(u->clock, u->mask);
+        memw();
+        u->enabled = false;
+        u->suspends++;
     }
     spin_unlock_irqrestore(&rpm_lock, irq);
 }

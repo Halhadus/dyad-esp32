@@ -16,20 +16,31 @@ function readInt(data, off = 0) { return new DataView(data.buffer,data.byteOffse
 function decodeName(data) { return decoder.decode(data.subarray(0, data.indexOf(0) < 0 ? data.length : data.indexOf(0))); }
 function append(a,b) { const data = new Uint8Array(a.length+b.length); data.set(a); data.set(b,a.length); return data; }
 function consume() {
-    while (buffer.length >= 2) {
-        if (buffer[0] !== 0xa5 || buffer[1] !== 0x5a) { buffer = buffer.slice(1); continue; }
-        if (buffer.length < 6) return;
-        const len = buffer[4] | buffer[5] << 8;
-        if (len > 1272) { buffer = buffer.slice(1); continue; }
-        if (buffer.length < len + 8) return;
-        const packet = buffer.slice(0,len+8); buffer = buffer.slice(len+8);
-        if (crc(packet.subarray(0,len+6)) !== (packet[len+6] | packet[len+7]<<8)) continue;
-        if (!pending || packet[2] !== pending.command || !(packet[3]&128)) continue;
+    let offset = 0;
+    while (offset < buffer.length) {
+        const start = buffer.indexOf(0xa5, offset);
+        if (start < 0) { offset = buffer.length; break; }
+        offset = start;
+        if (start + 1 === buffer.length) break;
+        if (buffer[start + 1] !== 0x5a) { offset++; continue; }
+        if (start + 6 > buffer.length) break;
+        const len = buffer[start + 4] | buffer[start + 5] << 8;
+        if (len > 1272) { offset++; continue; }
+        const end = start + len + 8;
+        if (end > buffer.length) break;
+        const packet = buffer.subarray(start, end);
+        if (crc(packet.subarray(0, len + 6)) !== (packet[len + 6] | packet[len + 7] << 8)) {
+            offset++;
+            continue;
+        }
+        offset = end;
+        if (!pending || packet[2] !== pending.command || !(packet[3] & 128)) continue;
         const item = pending; pending = null; clearTimeout(item.timer);
-        const data = packet.slice(6,len+6);
-        if (packet[3]&64) item.reject(new Error("Board rejected command 0x"+packet[2].toString(16)+" ("+(data.length===4 ? readInt(data) : "protocol error")+")"));
+        const data = packet.subarray(6, len + 6);
+        if (packet[3] & 64) item.reject(new Error("Board rejected command 0x" + packet[2].toString(16) + " (" + (data.length === 4 ? readInt(data) : "protocol error") + ")"));
         else item.resolve(data);
     }
+    if (offset) buffer = buffer.slice(offset);
 }
 async function readLoop() {
     try {

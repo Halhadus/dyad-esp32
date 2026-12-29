@@ -57,8 +57,16 @@ XIP_TEXT int autostart_run(const char *path)
     size_t total = 0;
     while (total < AUTOSTART_MAX_BUF) {
         ssize_t n = vfs_read(fd, buf + total, AUTOSTART_MAX_BUF - total);
-        if (n <= 0) break;
+        if (n < 0) { (void)vfs_close(fd); return (int)n; }
+        if (n == 0) break;
         total += (size_t)n;
+    }
+    if (total == AUTOSTART_MAX_BUF) {
+        char extra;
+        ssize_t n = vfs_read(fd, &extra, 1);
+        if (n < 0) { (void)vfs_close(fd); return (int)n; }
+        if (n > 0 && extra != '\n')
+            while (total > 0 && buf[total - 1] != '\n') total--;
     }
     (void)vfs_close(fd);
     buf[total] = '\0';

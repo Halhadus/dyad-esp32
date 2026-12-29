@@ -60,9 +60,13 @@ typedef struct {
 
 static vendord_interface_t _vendord_itf[CFG_TUD_VENDOR];
 
+#ifndef CFG_TUD_VENDOR_TX_XFER_BUFSIZE
+#define CFG_TUD_VENDOR_TX_XFER_BUFSIZE CFG_TUD_VENDOR_EPSIZE
+#endif
+
 typedef struct {
   TUD_EPBUF_DEF(epout, CFG_TUD_VENDOR_EPSIZE);
-  TUD_EPBUF_DEF(epin, CFG_TUD_VENDOR_EPSIZE);
+  TUD_EPBUF_DEF(epin, CFG_TUD_VENDOR_TX_XFER_BUFSIZE);
 } vendord_epbuf_t;
 
 CFG_TUD_MEM_SECTION static vendord_epbuf_t _vendord_epbuf[CFG_TUD_VENDOR];
@@ -141,6 +145,22 @@ uint32_t tud_vendor_n_write_available (uint8_t itf) {
 //--------------------------------------------------------------------+
 // USBD Driver API
 //--------------------------------------------------------------------+
+#if defined(CFG_TUD_VENDOR_EXTERNAL_FIFO) && CFG_TUD_VENDOR_EXTERNAL_FIFO
+static struct {
+  uint8_t* rx;
+  uint8_t* tx;
+  uint16_t rx_size;
+  uint16_t tx_size;
+} _vendord_external;
+
+void vendord_set_fifos(uint8_t* rx, uint16_t rx_size, uint8_t* tx, uint16_t tx_size) {
+  _vendord_external.rx = rx;
+  _vendord_external.rx_size = rx_size;
+  _vendord_external.tx = tx;
+  _vendord_external.tx_size = tx_size;
+}
+#endif
+
 void vendord_init(void) {
   tu_memclr(_vendord_itf, sizeof(_vendord_itf));
 
@@ -155,10 +175,6 @@ void vendord_init(void) {
                           NULL;
                         #endif
 
-    tu_edpt_stream_init(&p_itf->rx.stream, false, false, false,
-                        rx_ff_buf, CFG_TUD_VENDOR_RX_BUFSIZE,
-                        p_epbuf->epout, CFG_TUD_VENDOR_EPSIZE);
-
     uint8_t* tx_ff_buf =
                         #if CFG_TUD_VENDOR_TX_BUFSIZE > 0
                           p_itf->tx.ff_buf;
@@ -166,9 +182,20 @@ void vendord_init(void) {
                           NULL;
                         #endif
 
+    uint16_t rx_size = CFG_TUD_VENDOR_RX_BUFSIZE, tx_size = CFG_TUD_VENDOR_TX_BUFSIZE;
+#if defined(CFG_TUD_VENDOR_EXTERNAL_FIFO) && CFG_TUD_VENDOR_EXTERNAL_FIFO
+    if (i == 0 && _vendord_external.rx && _vendord_external.tx) {
+      rx_ff_buf = _vendord_external.rx;
+      tx_ff_buf = _vendord_external.tx;
+      rx_size = _vendord_external.rx_size;
+      tx_size = _vendord_external.tx_size;
+    }
+#endif
+
+    tu_edpt_stream_init(&p_itf->rx.stream, false, false, false,
+                        rx_ff_buf, rx_size, p_epbuf->epout, CFG_TUD_VENDOR_EPSIZE);
     tu_edpt_stream_init(&p_itf->tx.stream, false, true, false,
-                        tx_ff_buf, CFG_TUD_VENDOR_TX_BUFSIZE,
-                        p_epbuf->epin, CFG_TUD_VENDOR_EPSIZE);
+                        tx_ff_buf, tx_size, p_epbuf->epin, CFG_TUD_VENDOR_TX_XFER_BUFSIZE);
   }
 }
 

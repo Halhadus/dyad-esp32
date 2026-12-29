@@ -4,6 +4,7 @@
 #include <dyad/dev.h>
 #include <dyad/sync.h>
 #include <dyad/power.h>
+#include <dyad/time.h>
 #include <dyad/cap_buses.h>
 #include <dyad/bus_proto.h>
 #include <uapi/dyad/ioctl.h>
@@ -90,23 +91,34 @@ static XIP_TEXT int i2c_do_xfer(uintptr_t idx, struct dyad_i2c_xfer *x)
     REG_SET_BIT(I2C_CTR_REG(idx), BIT(5));  /* TRANS_START */
     spin_unlock_irqrestore(&comm_lock, irq);
 
-    const uint32_t terminal = BIT(7) | BIT(3) | BIT(10) | BIT(8) | BIT(5);
-    uint32_t raw = 0;
-    for (unsigned n = 0; n < 50000u; n++) {
-        raw = REG_READ(I2C_INT_RAW_REG(idx));
-        if (raw & terminal) break;
-        arch_cpu_relax();
-    }
+    const uint32_t timeout = BIT(8) | BIT(13) | BIT(14);
+    const uint32_t fifo_error = BIT(2) | BIT(6) | BIT(11) | BIT(12);
+    const uint32_t terminal = BIT(7) | BIT(10) | BIT(5) | timeout | fifo_error;
+    ktime_t deadline = ktime_get_us() + 50000;
+    uint32_t raw;
+    do {
+        for (unsigned i = 0; i < 32u; i++) {
+            raw = REG_READ(I2C_INT_RAW_REG(idx));
+            if (raw & terminal) break;
+        }
+    } while (!(raw & terminal) && ktime_get_us() < deadline);
+
     int r = 0;
     irq = spin_lock_irqsave(&comm_lock);
-    if (!(raw & terminal)) r = -ETIMEDOUT;
-    else if (raw & BIT(5)) r = -EAGAIN;  /* arbitration lost */
-    else if (raw & BIT(10)) r = -ENXIO;  /* NACK */
-    else if (raw & BIT(8)) r = -ETIMEDOUT;
+    if (raw & BIT(5)) r = -EAGAIN;  /* arbitration lost */
+    else if (raw & BIT(10)) r = -ENXIO; /* NACK */
+    else if (raw & fifo_error) r = -EIO;
+    else if (!(raw & terminal) || (raw & timeout)) r = -ETIMEDOUT;
     else {
         for (int i = 0; i < x->rx_len; i++)
             x->rx[i] = (uint8_t)(REG_READ(I2C_DATA_REG(idx)) & 0xffu);
     }
+    if (r == -ETIMEDOUT || r == -EIO) {
+        REG_SET_BIT(I2C_CTR_REG(idx), BIT(10)); /* FSM_RST */
+        REG_SET_BIT(I2C_CTR_REG(idx), BIT(11)); /* CONF_UPGATE */
+    }
+    if (r == -ETIMEDOUT || r == -ENXIO)
+        (void)i2c_health_record(&i2c_hlth[idx], r == -ETIMEDOUT ? I2C_ERR_STRETCH_TO : I2C_ERR_NACK_ADDR);
     REG_WRITE(I2C_INT_CLR_REG(idx), raw & terminal);
     i2c_busy[idx & 1u] = 0u;
     spin_unlock_irqrestore(&comm_lock, irq);
@@ -132,6 +144,7 @@ static XIP_TEXT int i2c_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
         const struct dyad_i2c_cfg *cfg = arg;
         if (cfg->freq_hz == 0) {
             uint32_t irq = spin_lock_irqsave(&comm_lock);
+            if (i2c_busy[idx]) { spin_unlock_irqrestore(&comm_lock, irq); return -EBUSY; }
             if (i2c_pm_held[idx ? 1 : 0]) {
                 i2c_pm_held[idx ? 1 : 0] = false;
                 comm_clk_put(0, idx ? SYSTEM_CLK_EN_I2C1 : SYSTEM_CLK_EN_I2C0);
@@ -142,6 +155,7 @@ static XIP_TEXT int i2c_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
         if (cfg->freq_hz > 1000000u || cfg->sda_pin == cfg->scl_pin) return -EINVAL;
         if (!dyad_pin_is_free(cfg->sda_pin) || !dyad_pin_is_free(cfg->scl_pin)) return -EBUSY;
         uint32_t irq = spin_lock_irqsave(&comm_lock);
+        if (i2c_busy[idx]) { spin_unlock_irqrestore(&comm_lock, irq); return -EBUSY; }
         if (!i2c_pm_held[idx ? 1 : 0]) {
             comm_clk_enable(0, idx ? SYSTEM_CLK_EN_I2C1 : SYSTEM_CLK_EN_I2C0);
             i2c_pm_held[idx ? 1 : 0] = true;
@@ -181,14 +195,12 @@ static XIP_TEXT int i2c_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
         msg.is_read = (xf->tx_len == 0 && xf->rx_len > 0) ? 1u : 0u;
         msg.clk_hz = 100000u;
         if (msg.len > 0u && i2c_msg_validate(&msg) < 0) return -EINVAL;
-        int xr = i2c_do_xfer(idx, arg);
-        if (xr < 0)
-            (void)i2c_health_record(&i2c_hlth[idx], xr == -ETIMEDOUT ? I2C_ERR_STRETCH_TO : I2C_ERR_NACK_ADDR);
-        return xr;
+        return i2c_do_xfer(idx, arg);
     }
     if (cmd == DYAD_I2C_SET_ADV) {
         const struct dyad_i2c_adv *adv = arg;
         uint32_t irq = spin_lock_irqsave(&comm_lock);
+        if (i2c_busy[idx]) { spin_unlock_irqrestore(&comm_lock, irq); return -EBUSY; }
         comm_clk_enable(0, idx ? SYSTEM_CLK_EN_I2C1 : SYSTEM_CLK_EN_I2C0);
         uint32_t ctr = REG_READ(I2C_CTR_REG(idx));
         if (adv->mode) ctr &= ~BIT(4); else ctr |= BIT(4);
@@ -208,6 +220,7 @@ static XIP_TEXT int i2c_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
     }
     if (cmd == DYAD_I2C_RECOVER) {
         uint32_t irq = spin_lock_irqsave(&comm_lock);
+        if (i2c_busy[idx]) { spin_unlock_irqrestore(&comm_lock, irq); return -EBUSY; }
         comm_clk_enable(0, idx ? SYSTEM_CLK_EN_I2C1 : SYSTEM_CLK_EN_I2C0);
         /* Hardware 9-pulse SCL bus recovery + FIFO reset */
         REG_SET_BIT(I2C_SCL_SP_CONF_REG(idx), (9u << 1) | BIT(0));

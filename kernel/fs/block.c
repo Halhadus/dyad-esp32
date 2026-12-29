@@ -58,12 +58,18 @@ static void unlock_io(void) { mutex_unlock(&blk_io_lock); }
 
 static uint32_t blk_crc32(const void *data, size_t n)
 {
+    static const uint32_t nibble[16] = {
+        0x00000000u, 0x1db71064u, 0x3b6e20c8u, 0x26d930acu,
+        0x76dc4190u, 0x6b6b51f4u, 0x4db26158u, 0x5005713cu,
+        0xedb88320u, 0xf00f9344u, 0xd6d6a3e8u, 0xcb61b38cu,
+        0x9b64c2b0u, 0x86d3d2d4u, 0xa00ae278u, 0xbdbdf21cu,
+    };
     const uint8_t *p = data;
     uint32_t crc = 0xffffffffu;
     for (size_t i = 0; i < n; i++) {
         crc ^= p[i];
-        for (int b = 0; b < 8; b++)
-            crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)-(int32_t)(crc & 1u));
+        crc = (crc >> 4) ^ nibble[crc & 15u];
+        crc = (crc >> 4) ^ nibble[crc & 15u];
     }
     return ~crc;
 }
@@ -118,13 +124,15 @@ static int blk_unregister_locked(int id)
     void *priv = blk_devs[id].priv;
     uint32_t my_gen = blk_devs[id].gen;
     uint32_t lost = 0u;
-    struct { uint32_t lba; uint8_t data[BLK_BUF_MAX]; } dirty_copy[BLK_BUF_SLOTS];
+    uint32_t bs = blk_devs[id].block_size;
+    struct { uint32_t lba, crc; uint8_t data[BLK_BUF_MAX]; } dirty_copy[BLK_BUF_SLOTS];
     uint32_t n_dirty = 0u;
     for (uint32_t i = 0; i < BLK_BUF_SLOTS; i++) {
         if (bcache[i].valid && bcache[i].dev_id == id && bcache[i].dev_gen == my_gen) {
             if (bcache[i].dirty && n_dirty < BLK_BUF_SLOTS) {
                 dirty_copy[n_dirty].lba = bcache[i].lba;
-                memcpy(dirty_copy[n_dirty].data, bcache[i].data, BLK_BUF_MAX);
+                dirty_copy[n_dirty].crc = bcache[i].crc;
+                memcpy(dirty_copy[n_dirty].data, bcache[i].data, bs);
                 n_dirty++;
             }
             bcache[i].valid = false;
@@ -136,7 +144,8 @@ static int blk_unregister_locked(int id)
     /* Phase 2: perform potentially blocking backend flush OUTSIDE blk_lock */
     if (n_dirty > 0u && ops && ops->write_blocks) {
         for (uint32_t i = 0; i < n_dirty; i++) {
-            if (ops->write_blocks(priv, dirty_copy[i].lba, 1u, dirty_copy[i].data) < 0)
+            if (blk_crc32(dirty_copy[i].data, bs) != dirty_copy[i].crc ||
+                ops->write_blocks(priv, dirty_copy[i].lba, 1u, dirty_copy[i].data) < 0)
                 lost++;
         }
     } else if (n_dirty > 0u) {
@@ -235,8 +244,15 @@ static int bcache_flush_slot_idx(uint32_t idx)
     const struct blk_ops *ops = d->ops;
     void *priv = d->priv;
     uint32_t bs = (d->block_size <= BLK_BUF_MAX) ? d->block_size : BLK_BUF_MAX;
+    uint32_t crc = b->crc;
     memcpy(snap, b->data, bs);
     spin_unlock_irqrestore(&blk_lock, f);
+    if (blk_crc32(snap, bs) != crc) {
+        f = spin_lock_irqsave(&blk_lock);
+        d->stats.crc_failures++;
+        spin_unlock_irqrestore(&blk_lock, f);
+        return -EIO;
+    }
 
 #ifndef HOST_TEST
     {
@@ -335,6 +351,7 @@ static int blk_read_one(int id, uint32_t lba, void *buf, bool allow_ra)
     if (b) {
         if (blk_crc32(b->data, bs) != b->crc) {
             d->stats.crc_failures++;
+            if (b->dirty) { spin_unlock_irqrestore(&blk_lock, f); return -EIO; }
             b->valid = false;
         } else {
             memcpy(buf, b->data, bs);

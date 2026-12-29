@@ -34,13 +34,15 @@ struct i2s_unit {
     int tx_ch, rx_ch;
     uint8_t *tx_dma_buf;
     uint8_t *rx_dma_buf;
-    uint8_t tx_ring[I2S_RING_SZ];
-    uint8_t rx_ring[I2S_RING_SZ];
+    uint8_t tx_ring[I2S_RING_SZ] __aligned(4);
+    uint8_t rx_ring[I2S_RING_SZ] __aligned(4);
     uint32_t tx_head, tx_tail, rx_head, rx_tail;
     uint64_t start_ts_us;
     uint32_t last_tx_frames;
     struct dyad_i2s_stream_st stream_st;
     spinlock_t lock;
+    struct mutex control;
+    uint32_t generation;
 };
 
 static struct i2s_unit i2s_units[2] = {
@@ -48,15 +50,35 @@ static struct i2s_unit i2s_units[2] = {
     { .idx = 1, .dir_mask = 1u, .tx_ch = -1, .rx_ch = -1, .lock = SPINLOCK_INIT },
 };
 
+static void i2s_ring_put(uint8_t *ring, uint32_t head, const uint8_t *src, size_t len)
+{
+    size_t off = head % I2S_RING_SZ;
+    size_t first = MIN(len, I2S_RING_SZ - off);
+    memcpy(ring + off, src, first);
+    if (len > first) memcpy(ring, src + first, len - first);
+}
+
+static void i2s_ring_get(uint8_t *dst, const uint8_t *ring, uint32_t tail, size_t len)
+{
+    size_t off = tail % I2S_RING_SZ;
+    size_t first = MIN(len, I2S_RING_SZ - off);
+    memcpy(dst, ring + off, first);
+    if (len > first) memcpy(dst + first, ring, len - first);
+}
+
 static void i2s_kick_tx_dma(struct i2s_unit *u);
 static void i2s_kick_rx_dma(struct i2s_unit *u);
 
 static void i2s_dma_tx_done(int ch, enum gdma_dir dir, int status, void *arg)
 {
-    (void)ch; (void)dir;
-    struct i2s_unit *u = arg;
-    if (!u) return;
+    (void)dir;
+    uintptr_t token = (uintptr_t)arg;
+    struct i2s_unit *u = &i2s_units[token & 1u];
     uint32_t fl = spin_lock_irqsave(&u->lock);
+    if (!u->running || ch != u->tx_ch || !u->tx_active || (token >> 1) != u->generation) {
+        spin_unlock_irqrestore(&u->lock, fl);
+        return;
+    }
     u->tx_active = false;
     if (status < 0) u->underruns++;
     bool cont = u->running && u->use_dma && (u->tx_head != u->tx_tail);
@@ -66,17 +88,20 @@ static void i2s_dma_tx_done(int ch, enum gdma_dir dir, int status, void *arg)
 
 static void i2s_dma_rx_done(int ch, enum gdma_dir dir, int status, void *arg)
 {
-    (void)ch; (void)dir;
-    struct i2s_unit *u = arg;
-    if (!u || !u->rx_dma_buf) return;
+    (void)dir;
+    uintptr_t token = (uintptr_t)arg;
+    struct i2s_unit *u = &i2s_units[token & 1u];
     uint32_t fl = spin_lock_irqsave(&u->lock);
+    if (!u->running || ch != u->rx_ch || !u->rx_active || (token >> 1) != u->generation) {
+        spin_unlock_irqrestore(&u->lock, fl);
+        return;
+    }
     u->rx_active = false;
     if (status == 0) {
         size_t sp = I2S_RING_SZ - (size_t)(u->rx_head - u->rx_tail);
         if (sp < I2S_DMA_SZ) u->overruns++;
         size_t cp = MIN(sp, (size_t)I2S_DMA_SZ);
-        for (size_t k = 0; k < cp; k++)
-            u->rx_ring[(u->rx_head + k) % I2S_RING_SZ] = u->rx_dma_buf[k];
+        i2s_ring_put(u->rx_ring, u->rx_head, u->rx_dma_buf, cp);
         u->rx_head += (uint32_t)cp;
     } else {
         u->overruns++;
@@ -88,45 +113,39 @@ static void i2s_dma_rx_done(int ch, enum gdma_dir dir, int status, void *arg)
 
 static void i2s_kick_tx_dma(struct i2s_unit *u)
 {
-    if (!u->tx_dma_buf || u->tx_ch < 0) return;
     uint32_t fl = spin_lock_irqsave(&u->lock);
-    if (u->tx_active) { spin_unlock_irqrestore(&u->lock, fl); return; }
-    size_t av = (size_t)(u->tx_head - u->tx_tail);
-    if (av == 0) { spin_unlock_irqrestore(&u->lock, fl); return; }
-    size_t n = MIN(av, (size_t)I2S_DMA_SZ);
-    for (size_t k = 0; k < n; k++)
-        u->tx_dma_buf[k] = u->tx_ring[(u->tx_tail + k) % I2S_RING_SZ];
-    u->tx_tail += (uint32_t)n;
-    u->tx_active = true;
-    spin_unlock_irqrestore(&u->lock, fl);
-
+    if (!u->running || !u->use_dma || !u->tx_dma_buf || u->tx_ch < 0 || u->tx_active) goto out;
+    size_t n = MIN((size_t)(u->tx_head - u->tx_tail), (size_t)I2S_DMA_SZ);
+    if (n == 0) goto out;
+    i2s_ring_get(u->tx_dma_buf, u->tx_ring, u->tx_tail, n);
     uint32_t peri = u->idx ? GDMA_PERI_I2S1 : GDMA_PERI_I2S0;
-    (void)gdma_set_callback(u->tx_ch, GDMA_DIR_TX, i2s_dma_tx_done, u);
+    void *arg = (void *)(uintptr_t)((u->generation << 1) | (uint32_t)u->idx);
+    (void)gdma_set_callback(u->tx_ch, GDMA_DIR_TX, i2s_dma_tx_done, arg);
     if (gdma_periph_start(u->tx_ch, peri, NULL, 0, u->tx_dma_buf, n) < 0) {
-        fl = spin_lock_irqsave(&u->lock);
-        u->tx_active = false;
         u->underruns++;
-        spin_unlock_irqrestore(&u->lock, fl);
+    } else {
+        u->tx_tail += (uint32_t)n;
+        u->tx_active = true;
     }
+out:
+    spin_unlock_irqrestore(&u->lock, fl);
 }
 
 static void i2s_kick_rx_dma(struct i2s_unit *u)
 {
-    if (!u->rx_dma_buf || u->rx_ch < 0) return;
     uint32_t fl = spin_lock_irqsave(&u->lock);
-    if (u->rx_active) { spin_unlock_irqrestore(&u->lock, fl); return; }
-    u->rx_active = true;
-    spin_unlock_irqrestore(&u->lock, fl);
-
+    if (!u->running || !u->use_dma || !u->rx_dma_buf || u->rx_ch < 0 || u->rx_active) goto out;
     uint32_t peri = u->idx ? GDMA_PERI_I2S1 : GDMA_PERI_I2S0;
     REG_WRITE(I2S_RX_EOF_NUM_REG(u->idx), (I2S_DMA_SZ / 4u) - 1u);
-    (void)gdma_set_callback(u->rx_ch, GDMA_DIR_RX, i2s_dma_rx_done, u);
+    void *arg = (void *)(uintptr_t)((u->generation << 1) | (uint32_t)u->idx);
+    (void)gdma_set_callback(u->rx_ch, GDMA_DIR_RX, i2s_dma_rx_done, arg);
     if (gdma_periph_start(u->rx_ch, peri, u->rx_dma_buf, I2S_DMA_SZ, NULL, 0) < 0) {
-        fl = spin_lock_irqsave(&u->lock);
-        u->rx_active = false;
         u->overruns++;
-        spin_unlock_irqrestore(&u->lock, fl);
+    } else {
+        u->rx_active = true;
     }
+out:
+    spin_unlock_irqrestore(&u->lock, fl);
 }
 
 static uint32_t i2s_calc_clkm(uint32_t target_hz, uint32_t *actual_out)
@@ -174,6 +193,7 @@ static int i2s_cfg_ext(struct i2s_unit *u, const struct dyad_i2s_ext_cfg *c)
         u->sample_rate = 0u;
         return 0;
     }
+    if (u->running) return -EBUSY;
     if (c->bits != 8 && c->bits != 16 && c->bits != 24 && c->bits != 32) return -EINVAL;
     const uint8_t pins[] = { c->mclk_pin, c->bck_pin, c->ws_pin, c->tx_pin, c->rx_pin };
     int rc = gpio_check_strap_pins(pins, ARRAY_SIZE(pins));
@@ -245,38 +265,43 @@ static int i2s_start(struct i2s_unit *u)
 {
     int i = u->idx;
     if (u->running) return 0;
-    pm_runtime_get(i ? DYAD_PM_I2S1 : DYAD_PM_I2S0);
+    unsigned pm = i ? DYAD_PM_I2S1 : DYAD_PM_I2S0;
+    int rc = pm_runtime_get(pm);
+    if (rc < 0) return rc;
     if (u->use_dma) {
         if ((u->dir_mask & 1u) && u->tx_ch < 0) {
             u->tx_ch = gdma_alloc_tx_prio(10u);
-            if (u->tx_ch >= 0 && !u->tx_dma_buf) {
-                u->tx_dma_buf = kmemalign(32u, I2S_DMA_SZ, MEM_INTERNAL | MEM_DMA | MEM_ZERO);
-                if (!u->tx_dma_buf) { gdma_free_tx(u->tx_ch); u->tx_ch = -1; }
-            }
+            if (u->tx_ch < 0) { rc = u->tx_ch; goto fail; }
+            u->tx_dma_buf = kmemalign(32u, I2S_DMA_SZ, MEM_INTERNAL | MEM_DMA | MEM_ZERO);
+            if (!u->tx_dma_buf) { rc = -ENOMEM; goto fail; }
         }
         if ((u->dir_mask & 2u) && u->rx_ch < 0) {
             u->rx_ch = gdma_alloc_rx_prio(10u);
-            if (u->rx_ch >= 0 && !u->rx_dma_buf) {
-                u->rx_dma_buf = kmemalign(32u, I2S_DMA_SZ, MEM_INTERNAL | MEM_DMA | MEM_ZERO);
-                if (!u->rx_dma_buf) { gdma_free_rx(u->rx_ch); u->rx_ch = -1; }
-            }
+            if (u->rx_ch < 0) { rc = u->rx_ch; goto fail; }
+            u->rx_dma_buf = kmemalign(32u, I2S_DMA_SZ, MEM_INTERNAL | MEM_DMA | MEM_ZERO);
+            if (!u->rx_dma_buf) { rc = -ENOMEM; goto fail; }
         }
     }
-    u->running = true;
-    u->start_ts_us = (uint64_t)ktime_get_us();
+    uint64_t start = (uint64_t)ktime_get_us();
+    uint32_t fl = spin_lock_irqsave(&u->lock);
+    u->generation = (u->generation + 1u) & 0x7fffffffu;
+    u->start_ts_us = start;
     u->last_tx_frames = u->tx_bytes / 4u;
     u->stream_st.sample_pos = 0u;
     u->stream_st.last_period_ts_us = u->start_ts_us;
     u->stream_st.rate_hz = u->actual_hz ? u->actual_hz : 48000u;
-    if (u->dir_mask & 1u) {
-        REG_SET_BIT(I2S_TX_CONF_REG(i), BIT(2));
-        if (u->use_dma && u->tx_ch >= 0 && u->tx_head != u->tx_tail) i2s_kick_tx_dma(u);
-    }
-    if (u->dir_mask & 2u) {
-        REG_SET_BIT(I2S_RX_CONF_REG(i), BIT(2));
-        if (u->use_dma && u->rx_ch >= 0) i2s_kick_rx_dma(u);
-    }
+    if (u->dir_mask & 1u) REG_SET_BIT(I2S_TX_CONF_REG(i), BIT(2));
+    if (u->dir_mask & 2u) REG_SET_BIT(I2S_RX_CONF_REG(i), BIT(2));
+    u->running = true;
+    spin_unlock_irqrestore(&u->lock, fl);
+    i2s_kick_tx_dma(u);
+    i2s_kick_rx_dma(u);
     return 0;
+
+fail:
+    (void)i2s_stop(u);
+    pm_runtime_put(pm);
+    return rc;
 }
 
 static int i2s_stop(struct i2s_unit *u)
@@ -322,8 +347,7 @@ static ssize_t i2s_write(void *priv, struct vfs_file *f, const void *buf, size_t
     size_t sp = I2S_RING_SZ - (size_t)(u->tx_head - u->tx_tail);
     if (sp == 0) { u->underruns++; spin_unlock_irqrestore(&u->lock, fl); return -EAGAIN; }
     size_t wr = MIN(n, sp);
-    const uint8_t *s = buf;
-    for (size_t k = 0; k < wr; k++) u->tx_ring[(u->tx_head + k) % I2S_RING_SZ] = s[k];
+    i2s_ring_put(u->tx_ring, u->tx_head, buf, wr);
     u->tx_head += (uint32_t)wr;
     u->tx_bytes += (uint32_t)wr;
     bool kick = u->running && u->use_dma && !u->tx_active && u->tx_ch >= 0;
@@ -346,8 +370,7 @@ static ssize_t i2s_read(void *priv, struct vfs_file *f, void *buf, size_t n)
         return 0;
     }
     size_t rd = MIN(n, av);
-    uint8_t *d = buf;
-    for (size_t k = 0; k < rd; k++) d[k] = u->rx_ring[(u->rx_tail + k) % I2S_RING_SZ];
+    i2s_ring_get(buf, u->rx_ring, u->rx_tail, rd);
     u->rx_tail += (uint32_t)rd;
     u->rx_bytes += (uint32_t)rd;
     spin_unlock_irqrestore(&u->lock, fl);
@@ -390,11 +413,8 @@ size_t audio_resample_linear_i16(const int16_t *in, size_t in_len, uint32_t src_
     return produced;
 }
 
-static XIP_TEXT int i2s_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void *arg)
+static int i2s_ioctl_control(struct i2s_unit *u, uint32_t cmd, void *arg)
 {
-    (void)f;
-    struct i2s_unit *u = priv;
-    if (!u) return -ENODEV;
     if (cmd == DYAD_I2S_CFG && arg) {
         extern int i2s_solve_clock(uint32_t src_hz, uint32_t sample_rate, uint8_t slot_bits,
                                    uint8_t channels, uint16_t mclk_mult, void *out);
@@ -422,6 +442,7 @@ static XIP_TEXT int i2s_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
         extern int32_t i2s_drift_ppm(uint64_t expected_samples, uint64_t actual_samples);
         struct dyad_i2s_stats *st = arg;
         uint64_t now_us = (uint64_t)ktime_get_us();
+        uint32_t fl = spin_lock_irqsave(&u->lock);
         st->tx_bytes = u->tx_bytes;
         st->rx_bytes = u->rx_bytes;
         st->underruns = u->underruns;
@@ -432,7 +453,8 @@ static XIP_TEXT int i2s_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
         sst->period_frames = I2S_DMA_SZ / 4u;
         sst->xrun_count = u->underruns + u->overruns;
         if (!u->start_ts_us && u->running) u->start_ts_us = now_us;
-        uint32_t cur_frames = u->tx_bytes / 4u;
+        spin_unlock_irqrestore(&u->lock, fl);
+        uint32_t cur_frames = st->tx_bytes / 4u;
         uint32_t delta_frames = cur_frames >= u->last_tx_frames ? (cur_frames - u->last_tx_frames) : 0u;
         u->last_tx_frames = cur_frames;
         if (delta_frames) (void)i2s_period_advance(sst, delta_frames, now_us);
@@ -447,12 +469,24 @@ static XIP_TEXT int i2s_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
     return -ENOTTY;
 }
 
+static int i2s_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void *arg)
+{
+    (void)f;
+    struct i2s_unit *u = priv;
+    if (!u) return -ENODEV;
+    mutex_lock(&u->control);
+    int rc = i2s_ioctl_control(u, cmd, arg);
+    mutex_unlock(&u->control);
+    return rc;
+}
+
 static const struct dev_ops i2s_ops = {
     .read = i2s_read, .write = i2s_write, .ioctl = i2s_ioctl, .poll = i2s_poll
 };
 
 static int audio_dev_init(void)
 {
+    for (size_t i = 0; i < ARRAY_SIZE(i2s_units); i++) mutex_init(&i2s_units[i].control);
     dev_register("i2s0", &i2s_ops, &i2s_units[0], DEV_F_LOCAL_ONLY);
     dev_register("i2s1", &i2s_ops, &i2s_units[1], DEV_F_LOCAL_ONLY);
     return 0;

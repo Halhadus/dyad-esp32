@@ -3,7 +3,7 @@
 #define DYAD_CONFIG_H
 
 #define DYAD_NAME                "dyad"
-#define DYAD_VERSION             "0.9.007"
+#define DYAD_VERSION             "0.9.008"
 
 /* Logging defaults: 0=EMERG .. 6=INFO, 7=DEBUG, 8=TRACE, -1=OFF */
 #ifndef DYAD_LOG_LEVEL

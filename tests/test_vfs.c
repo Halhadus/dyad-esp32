@@ -10,6 +10,9 @@ static struct proc process;
 static uint8_t storage[64 * 1024] __aligned(16);
 static unsigned open_count, close_count;
 static int marker;
+static ktime_t test_us;
+ktime_t ktime_get_us(void) { return test_us; }
+void sched_sleep_us(ktime_t elapsed) { test_us += elapsed; }
 uint32_t arch_irq_save(void) { return 0; }
 void arch_irq_restore(uint32_t f) { (void)f; }
 void arch_cpu_relax(void) {}
@@ -63,8 +66,22 @@ static void test_pipe(void)
     assert(vfs_pipe(fds) == 0);
     assert(vfs_read(fds[0], NULL, 0) == 0);
     assert(vfs_write(fds[1], NULL, 0) == 0);
-    assert(vfs_close(fds[0]) == 0);
+    uint8_t sent[384], received[256];
+    for (size_t i = 0; i < sizeof(sent); i++) sent[i] = (uint8_t)(i ^ (i >> 8));
+    assert(vfs_read(fds[0], received, sizeof(received)) == -EAGAIN);
+    struct dyad_pollfd pfd = { .fd = fds[0], .events = DYAD_POLLIN };
+    assert(vfs_poll(&pfd, 1, 2) == 0 && test_us == 2000 && pfd.revents == 0);
+    assert(vfs_write(fds[1], sent, sizeof(sent)) == 256);
+    assert(vfs_write(fds[1], sent, 1) == -EAGAIN);
+    assert(vfs_poll(&pfd, 1, 0) == 1 && pfd.revents == DYAD_POLLIN);
+    assert(vfs_read(fds[0], received, 128) == 128 && !memcmp(received, sent, 128));
+    assert(vfs_write(fds[1], sent + 256, 128) == 128);
     assert(vfs_close(fds[1]) == 0);
+    assert(vfs_poll(&pfd, 1, 0) == 1 && pfd.revents == (DYAD_POLLIN | DYAD_POLLHUP));
+    assert(vfs_read(fds[0], received, sizeof(received)) == 256);
+    assert(!memcmp(received, sent + 128, 256));
+    assert(vfs_read(fds[0], received, sizeof(received)) == 0);
+    assert(vfs_close(fds[0]) == 0);
 
     int opened[CONFIG_MAX_FDS - 1];
     for (size_t i = 0; i < ARRAY_SIZE(opened); i++) {
@@ -128,7 +145,7 @@ int main(void)
     char path[16]; assert(vfs_resolve_path("/dev/../dev/state", path, sizeof(path)) == 0);
     assert(!strcmp(path, "/dev/state"));
     assert(vfs_resolve_path("/01234567890123456789", path, sizeof(path)) == -ENAMETOOLONG);
-    assert(vfs_poll(NULL, 0, 0) == -ENOSYS);
+    assert(vfs_poll(NULL, 0, 0) == 0);
     test_mount_lifetime();
     test_flock_lifetime();
     test_pipe();

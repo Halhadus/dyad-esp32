@@ -2,7 +2,7 @@ CC := gcc
 CFLAGS := -O2 -fno-builtin -DHOST_TEST -Wall -Wextra -Wno-unused-parameter -I../include -I../kernel/include -std=gnu11
 
 .PHONY: all run clean
-all: test_kernel_subsystems test_vfs test_elf test_subsystems test_console_uio test_coproc_lazy test_coproc_eager test_platform_ext test_cap_ext test_comm_mmio test_timer_dma_mmio
+all: test_kernel_subsystems test_vfs test_elf test_subsystems test_console_uio test_coproc_lazy test_coproc_eager test_platform_ext test_cap_ext test_comm_mmio test_timer_dma_mmio test_spi_mmio
 
 test_kernel_subsystems: test_kernel_subsystems.c ../kernel/core/log.c ../kernel/core/trace.c ../kernel/core/devmodel.c \
 	../kernel/core/rgroup.c ../kernel/core/accel.c ../kernel/core/cap_sec_store.c ../kernel/mm/heap.c ../kernel/mm/slab.c \
@@ -38,6 +38,9 @@ test_comm_mmio: test_comm_mmio.c ../kernel/core/bus_proto.c ../kernel/core/cap_m
 	../kernel/drivers/can.c ../kernel/drivers/uhci.c ../kernel/arch/xtensa/regs.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter-out ../kernel/drivers/% %.h,$^)
 
+test_spi_mmio: test_spi_mmio.c ../kernel/drivers/spi.c ../kernel/arch/xtensa/regs.h
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $<
+
 test_timer_dma_mmio: test_timer_dma_mmio.c ../kernel/drivers/gptimer.c ../kernel/drivers/gdma.c ../kernel/arch/xtensa/regs.h ../kernel/arch/xtensa/wcl.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $<
 
@@ -54,10 +57,11 @@ run: all
 	./test_console_uio
 	./test_comm_mmio
 	./test_timer_dma_mmio
+	./test_spi_mmio
 	./test_coproc_lazy
 	./test_coproc_eager
 	python3 test_boot.py
 	python3 test_tools.py
 
 clean:
-	rm -f test_kernel_subsystems test_platform_ext test_cap_ext test_vfs test_elf test_subsystems test_console_uio test_coproc_lazy test_coproc_eager test_comm_mmio test_timer_dma_mmio
+	rm -f test_kernel_subsystems test_platform_ext test_cap_ext test_vfs test_elf test_subsystems test_console_uio test_coproc_lazy test_coproc_eager test_comm_mmio test_timer_dma_mmio test_spi_mmio

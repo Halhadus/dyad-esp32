@@ -3,6 +3,20 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [0.9.008] - 2026-12-29
+
+- Allocate 4096-byte RX and 1024-byte TX USB Vendor FIFOs in Vendor mode, with smaller built-in FIFOs under memory pressure. Batch IN transfers, service pending events during I/O, and serialize mode and role changes.
+- Fix SPI2/SPI3 mode, chip-select and command/address encoding. Wait for register updates, clean up failed transfers, reduce PIO register accesses, and place the SPI driver in flash. Keep CS asserted across PIO chunks in all line modes and emit command, address and dummy phases only on the first chunk.
+- Disconnect completed synchronous GDMA peripheral channels before releasing their clock reference. Capture IRQ callbacks and their arguments before a channel can be reused.
+- Bound I2C transfers by elapsed time, report FIFO errors, and prevent mid-transfer reconfiguration.
+- Serialize I2S control and DMA start/stop, retain queued TX data when DMA submission fails, and copy ring data in contiguous spans.
+- Keep interrupts available during SDMMC I/O and card initialization. Use DMA for aligned 16-sector requests in internal DRAM, handle unaligned PIO buffers, and stop the DMA engine before returning.
+- Wire VFS poll to pipe and peripheral readiness, including USB Vendor and HID. Copy pipe data in contiguous spans.
+- Speed up block cache CRC32 and check dirty blocks before writeback.
+- Keep equal-priority MQ messages in FIFO order and prevent duplicate named queues and shared-memory slots.
+- Skip runtime-PM idle checks for already-gated peripheral units.
+- Skip a truncated final autostart record and reduce Web Serial parser copying on console output.
+
 ## [0.9.007] - 2026-12-28
 
 - Reserve GPIO3 only when the eFuse configuration uses it for JTAG source selection at reset.

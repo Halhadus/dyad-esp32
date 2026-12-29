@@ -8,6 +8,7 @@
 #include <dyad/mm.h>
 #include <uapi/dyad/ioctl.h>
 #include "../../arch/xtensa/regs.h"
+#include "otg.h"
 extern void cache_sync_range(void *addr, size_t len, int flags);
 
 #define DWC2_BASE       0x60080000u
@@ -397,7 +398,7 @@ int usb_host_parse_config_desc(const uint8_t *cfg, size_t len,
 int usb_host_enumerate(void)
 {
     if (usb_role != DYAD_USB_ROLE_HOST) {
-        int ir = usb_host_init_mode();
+        int ir = usb_otg_set_role(DYAD_USB_ROLE_HOST);
         if (ir < 0) return ir;
     }
     int r = usb_host_port_reset();
@@ -496,13 +497,6 @@ int usb_host_get_info(struct dyad_usb_host_dev *out)
 }
 
 uint32_t usb_otg_get_role(void) { return usb_role; }
-
-int usb_otg_set_role(uint32_t role)
-{
-    if (role == DYAD_USB_ROLE_HOST) return usb_host_init_mode();
-    if (role == DYAD_USB_ROLE_DEVICE) { usb_host_stop_mode(); return 0; }
-    return -EINVAL;
-}
 
 #define USB_HOST_MAX_DEVS 4u
 static struct dyad_usb_host_dev host_devs[USB_HOST_MAX_DEVS];

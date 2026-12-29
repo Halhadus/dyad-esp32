@@ -14,8 +14,6 @@
 #include <dyad/cap_io_dma.h>
 #include "../arch/xtensa/regs.h"
 
-#define GDMA_DRAM_LOW     0x3fc88000u
-#define GDMA_DRAM_HIGH    0x3fcf0000u
 #define GDMA_MIN_BYTES    64u
 #define GDMA_PSRAM_ALIGN  32u
 
@@ -123,7 +121,7 @@ static uint8_t m2m_trig_id = 0; /* Valid trigger ID 0..9 (ESP32-S3 silicon requi
 static bool is_internal_sram(const void *p, size_t len)
 {
     uintptr_t a = (uintptr_t)p;
-    return a >= GDMA_DRAM_LOW && a < GDMA_DRAM_HIGH && len <= GDMA_DRAM_HIGH - a && (a & 3u) == 0;
+    return a >= S3_DMA_DRAM_LOW && a < S3_DMA_DRAM_HIGH && len <= S3_DMA_DRAM_HIGH - a && (a & 3u) == 0;
 }
 
 static bool is_ext_psram(const void *p, size_t len)
@@ -177,8 +175,9 @@ static void gdma_rx_isr(void *arg)
 {
     int ch = (int)(uintptr_t)arg;
     if (ch < 0 || ch >= GDMA_MAX_CH) return;
+    uint32_t f = spin_lock_irqsave(&gdma_lock);
     uint32_t st = REG_READ(GDMA_IN_INT_ST(ch));
-    if (!st) return;
+    if (!st) { spin_unlock_irqrestore(&gdma_lock, f); return; }
     REG_WRITE(GDMA_IN_INT_CLR(ch), st);
     gdma_irqs++;
     int rc = (st & (BIT(2) | BIT(3))) ? -EIO : 0;
@@ -187,6 +186,7 @@ static void gdma_rx_isr(void *arg)
     comp_complete_all(&rx_done[ch]);
     gdma_done_cb_t cb = rx_cb[ch];
     void *ca = rx_cb_arg[ch];
+    spin_unlock_irqrestore(&gdma_lock, f);
     if (cb) {
         cb(ch, GDMA_DIR_RX, rc, ca);
     }
@@ -196,8 +196,9 @@ static void gdma_tx_isr(void *arg)
 {
     int ch = (int)(uintptr_t)arg;
     if (ch < 0 || ch >= GDMA_MAX_CH) return;
+    uint32_t f = spin_lock_irqsave(&gdma_lock);
     uint32_t st = REG_READ(GDMA_OUT_INT_ST(ch));
-    if (!st) return;
+    if (!st) { spin_unlock_irqrestore(&gdma_lock, f); return; }
     REG_WRITE(GDMA_OUT_INT_CLR(ch), st);
     gdma_irqs++;
     int rc = (st & BIT(2)) ? -EIO : 0;
@@ -206,6 +207,7 @@ static void gdma_tx_isr(void *arg)
     comp_complete_all(&tx_done[ch]);
     gdma_done_cb_t cb = tx_cb[ch];
     void *ca = tx_cb_arg[ch];
+    spin_unlock_irqrestore(&gdma_lock, f);
     if (cb) {
         cb(ch, GDMA_DIR_TX, rc, ca);
     }
@@ -669,12 +671,20 @@ int gdma_periph_wait(int ch, bool wait_rx, bool wait_tx)
                 break;
         }
     }
-    if (wait_rx) REG_WRITE(GDMA_IN_INT_CLR(ch), 0xffffffffu);
-    if (wait_tx) REG_WRITE(GDMA_OUT_INT_CLR(ch), 0xffffffffu);
     bool drop_pm = false;
     uint32_t f = spin_lock_irqsave(&gdma_lock);
-    if (wait_rx) gdma_release_peri_locked(ch, GDMA_DIR_RX);
-    if (wait_tx) gdma_release_peri_locked(ch, GDMA_DIR_TX);
+    if (wait_rx) {
+        REG_WRITE(GDMA_IN_INT_ENA(ch), 0u);
+        REG_WRITE(GDMA_IN_INT_CLR(ch), 0xffffffffu);
+        REG_WRITE(GDMA_IN_PERI_SEL(ch), 0x3fu);
+        gdma_release_peri_locked(ch, GDMA_DIR_RX);
+    }
+    if (wait_tx) {
+        REG_WRITE(GDMA_OUT_INT_ENA(ch), 0u);
+        REG_WRITE(GDMA_OUT_INT_CLR(ch), 0xffffffffu);
+        REG_WRITE(GDMA_OUT_PERI_SEL(ch), 0x3fu);
+        gdma_release_peri_locked(ch, GDMA_DIR_TX);
+    }
     if (ch_rx_peri[ch] < 0 && ch_tx_peri[ch] < 0 && (pm_held_mask & BIT((uint32_t)ch))) {
         pm_held_mask &= ~BIT((uint32_t)ch);
         drop_pm = true;

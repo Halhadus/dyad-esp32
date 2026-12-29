@@ -12,6 +12,9 @@
 #define REG_SET_FIELD(addr, mask, shift, val) \
     (REG32(addr) = (REG32(addr) & ~(uint32_t)(mask)) | (((uint32_t)(val) << (shift)) & (uint32_t)(mask)))
 
+#define S3_DMA_DRAM_LOW     0x3fc88000u
+#define S3_DMA_DRAM_HIGH    0x3fcf0000u
+
 #define DR_UART0_BASE       0x60000000u
 #define DR_GPIO_BASE        0x60004000u
 #define DR_EFUSE_BASE       0x60007000u
@@ -166,6 +169,8 @@
 #define SIG_SPI3_D_OUT   68
 #define SIG_SPI3_Q_IN    67
 #define SIG_SPI3_Q_OUT   67
+#define SIG_SPI3_HD      69
+#define SIG_SPI3_WP      70
 #define SIG_SPI3_CS0_IN  71
 #define SIG_SPI3_CS0_OUT 71
 #define SIG_GPIO_OUT_IDX 256
