@@ -5,7 +5,7 @@
 /* ---- §5 DMA ---- */
 int dma_chain_build(struct dyad_dma_chain_desc *out, uint32_t cap, const uintptr_t *addrs, const uint32_t *lens, uint32_t n, bool cyclic)
 {
-    if (!out || !addrs || !lens || n == 0u || n > cap) return -EINVAL;
+    if (!out || !addrs || !lens || n == 0u || n > cap || n > UINT16_MAX) return -EINVAL;
     for (uint32_t i = 0; i < n; i++) {
         if (!addrs[i] || !lens[i] || lens[i] > 4064u) return -EINVAL;
         out[i].addr = addrs[i];
@@ -28,8 +28,9 @@ int dma_chan_progress(const struct dyad_dma_chan_handle *h, uint32_t *residue_ou
 int dma_chan_admit_deadline(uint32_t bytes, uint32_t bw_kbps, uint32_t queue_wait_us, uint32_t deadline_us)
 {
     if (!bw_kbps) return -EINVAL;
-    uint64_t xfer_us = ((uint64_t)bytes * 8000ull) / bw_kbps;
-    return (queue_wait_us + xfer_us <= deadline_us) ? 0 : -EBUSY;
+    if (queue_wait_us > deadline_us) return -EBUSY;
+    uint64_t budget = (uint64_t)(deadline_us - queue_wait_us) * bw_kbps;
+    return (uint64_t)bytes * 8000u <= budget ? 0 : -EBUSY;
 }
 
 int dma_chan_quarantine(struct dyad_dma_chan_handle *h, bool on)
@@ -50,6 +51,8 @@ int dma_cache_batch_ranges(uintptr_t *addrs, size_t *lens, uint32_t *count_io)
 {
     if (!addrs || !lens || !count_io || *count_io == 0u) return -EINVAL;
     uint32_t n = *count_io, out = 0u;
+    for (uint32_t i = 0; i < n; i++)
+        if (lens[i] > UINTPTR_MAX - addrs[i]) return -EOVERFLOW;
     for (uint32_t i = 0; i < n; i++) {
         if (out > 0u && addrs[out - 1u] + lens[out - 1u] == addrs[i]) {
             lens[out - 1u] += lens[i];
@@ -76,9 +79,9 @@ int dma_handoff_buf(struct dyad_dma_chan_handle *src_rx, struct dyad_dma_chan_ha
 int dma_period_check(struct dyad_dma_chan_handle *h, uint32_t advanced_bytes)
 {
     if (!h || !h->period_bytes) return 0;
-    uint32_t prev_p = h->done_bytes / h->period_bytes;
+    uint32_t remaining = h->period_bytes - h->done_bytes % h->period_bytes;
     h->done_bytes += advanced_bytes;
-    return (h->done_bytes / h->period_bytes > prev_p) ? 1 : 0;
+    return advanced_bytes >= remaining;
 }
 
 /* ---- §6 Async I/O ---- */

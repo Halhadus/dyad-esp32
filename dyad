@@ -95,7 +95,8 @@ case "$cmd" in
         print_env
         ;;
     test)
-        exec make -C "$repo_dir/tests" clean run
+        make -C "$repo_dir/tests" clean
+        exec make -C "$repo_dir/tests" run
         ;;
     build)
         exec make -C "$repo_dir" PYTHON="$py_bin" image "$@"

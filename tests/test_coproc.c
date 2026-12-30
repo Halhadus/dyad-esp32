@@ -149,6 +149,13 @@ int main(void) {
         failed+=run_case(cp,1,0);
         failed+=run_case(cp,1,1);
     }
+    threads[0].state = TH_BLOCKED;
+    threads[0].wake_time_us = 8;
+    assert(sched_next_wake_us() == 7);
+    threads[0].wake_time_us = 1;
+    assert(sched_next_wake_us() == 0);
+    threads[0].wake_time_us = 0;
+    assert(sched_next_wake_us() == 50000);
     test_mixed_transfer();
     test_suspend_and_stop();
     return failed!=0;

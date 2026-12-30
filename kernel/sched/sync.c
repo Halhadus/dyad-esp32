@@ -40,25 +40,13 @@ int wq_wake_n(struct wait_queue *wq, int max)
     return woke;
 }
 
-void wq_wake_all(struct wait_queue *wq)
-{
-    uint32_t f = spin_lock_irqsave(&wq->lock);
-    for (;;) {
-        struct list_head *n = list_pop_front(&wq->waiters);
-        if (!n) break;
-        struct thread *t = list_entry(n, struct thread, wq_node);
-        t->in_wq = false;
-        t->waiting_on_owner = NULL;
-        sched_unblock(t, 0);
-    }
-    spin_unlock_irqrestore(&wq->lock, f);
-}
+void wq_wake_all(struct wait_queue *wq) { (void)wq_wake_n(wq, INT_MAX); }
 
-static int wait_on_queue(struct wait_queue *wq, ktime_t timeout_us, bool interruptible)
+/* Enter with the queue locked and IRQs saved. Drop both before rescheduling. */
+static int wait_locked(struct wait_queue *wq, ktime_t timeout_us, bool interruptible, uint32_t f)
 {
     struct thread *t = current_thread();
-    if (!t) return -EINVAL;
-    uint32_t f = spin_lock_irqsave(&wq->lock);
+    if (!t) { spin_unlock_irqrestore(&wq->lock, f); return -EINVAL; }
     if (!t->in_wq) {
         list_add_tail(&t->wq_node, &wq->waiters);
         t->in_wq = true;
@@ -79,12 +67,32 @@ static int wait_on_queue(struct wait_queue *wq, ktime_t timeout_us, bool interru
 
 int wq_wait_timeout(struct wait_queue *wq, ktime_t timeout_us)
 {
-    return wait_on_queue(wq, timeout_us, false);
+    return wait_locked(wq, timeout_us, false, spin_lock_irqsave(&wq->lock));
+}
+
+int wq_wait_interruptible_locked(struct wait_queue *wq, ktime_t timeout_us, uint32_t flags)
+{
+    return wait_locked(wq, timeout_us, true, flags);
 }
 
 int wq_wait_interruptible(struct wait_queue *wq, ktime_t timeout_us)
 {
-    return wait_on_queue(wq, timeout_us, true);
+    return wq_wait_interruptible_locked(wq, timeout_us, spin_lock_irqsave(&wq->lock));
+}
+
+/* Keep the predicate protected until wakeups are serialized by the queue lock. */
+static void wait_guarded(struct wait_queue *wq, spinlock_t *guard, uint32_t flags, ktime_t delay)
+{
+    spin_lock(&wq->lock);
+    spin_unlock(guard);
+    (void)wait_locked(wq, delay, false, flags);
+}
+
+static ktime_t wait_slice(ktime_t deadline, ktime_t limit)
+{
+    if (!deadline) return limit;
+    ktime_t remaining = deadline - ktime_get_us();
+    return MIN(remaining, limit);
 }
 
 bool lock_would_deadlock(void *waiter_ptr, void *owner_ptr)
@@ -155,8 +163,7 @@ int mutex_trylock(struct mutex *m)
 int mutex_lock_timeout(struct mutex *m, ktime_t timeout_us)
 {
     struct thread *cur = current_thread();
-    ktime_t deadline = 0;
-    if (timeout_us > 0) deadline = ktime_get_us() + timeout_us;
+    ktime_t deadline = ktime_deadline_us(timeout_us);
     for (;;) {
         uint32_t f = spin_lock_irqsave(&m->lock);
         if (!m->locked) {
@@ -188,6 +195,8 @@ int mutex_lock_timeout(struct mutex *m, ktime_t timeout_us)
             klog_warn("sync", "deadlock detected on mutex %s (tid=%d)", m->name ? m->name : "?", cur->tid);
             return -EDEADLK;
         }
+        ktime_t delay = wait_slice(deadline, 10000);
+        if (delay <= 0) { spin_unlock_irqrestore(&m->lock, f); return -ETIMEDOUT; }
         m->contentions++;
         g_total_contentions++;
         trace_record_event(TRACE_LOCK_CONTEND, 0, (uint32_t)m->lock_id, cur ? (uint32_t)cur->tid : 0);
@@ -202,14 +211,7 @@ int mutex_lock_timeout(struct mutex *m, ktime_t timeout_us)
                 }
             }
         }
-        spin_unlock_irqrestore(&m->lock, f);
-        ktime_t wait_us = 10000;
-        if (deadline) {
-            ktime_t now = ktime_get_us();
-            if (now >= deadline) return -ETIMEDOUT;
-            wait_us = MIN(wait_us, deadline - now);
-        }
-        (void)wq_wait_timeout(&m->wq, wait_us);
+        wait_guarded(&m->wq, &m->lock, f, delay);
     }
 }
 
@@ -261,11 +263,7 @@ void sem_down(struct semaphore *s) { (void)sem_down_timeout(s, 0); }
 
 int sem_down_timeout(struct semaphore *s, ktime_t timeout_us)
 {
-    ktime_t deadline = 0;
-    if (timeout_us > 0) {
-        ktime_t now = ktime_get_us();
-        deadline = now + MIN(timeout_us, INT64_MAX - now);
-    }
+    ktime_t deadline = ktime_deadline_us(timeout_us);
     for (;;) {
         uint32_t f = spin_lock_irqsave(&s->lock);
         if (s->count > 0) {
@@ -273,15 +271,9 @@ int sem_down_timeout(struct semaphore *s, ktime_t timeout_us)
             spin_unlock_irqrestore(&s->lock, f);
             return 0;
         }
-        spin_unlock_irqrestore(&s->lock, f);
-        ktime_t wait_us = 10000;
-        if (deadline) {
-            ktime_t now = ktime_get_us();
-            if (now >= deadline) return -ETIMEDOUT;
-            wait_us = deadline - now;
-        }
-        int r = wq_wait_timeout(&s->wq, wait_us);
-        if (deadline && r == -ETIMEDOUT) return -ETIMEDOUT;
+        ktime_t delay = wait_slice(deadline, deadline ? INT64_MAX : 10000);
+        if (delay <= 0) { spin_unlock_irqrestore(&s->lock, f); return -ETIMEDOUT; }
+        wait_guarded(&s->wq, &s->lock, f, delay);
     }
 }
 
@@ -309,8 +301,7 @@ void rwlock_read_lock(struct rwlock *rw)
     for (;;) {
         uint32_t f = spin_lock_irqsave(&rw->lock);
         if (!rw->writer) { rw->readers++; spin_unlock_irqrestore(&rw->lock, f); return; }
-        spin_unlock_irqrestore(&rw->lock, f);
-        (void)wq_wait_timeout(&rw->rd_wq, 5000);
+        wait_guarded(&rw->rd_wq, &rw->lock, f, 5000);
     }
 }
 
@@ -333,8 +324,7 @@ void rwlock_write_lock(struct rwlock *rw)
             spin_unlock_irqrestore(&rw->lock, f);
             return;
         }
-        spin_unlock_irqrestore(&rw->lock, f);
-        (void)wq_wait_timeout(&rw->wr_wq, 5000);
+        wait_guarded(&rw->wr_wq, &rw->lock, f, 5000);
     }
 }
 
@@ -352,8 +342,9 @@ void rwlock_write_unlock(struct rwlock *rw)
 void cond_init(struct condvar *cv) { wq_init(&cv->wq); }
 int cond_wait_timeout(struct condvar *cv, struct mutex *m, ktime_t timeout_us)
 {
+    uint32_t f = spin_lock_irqsave(&cv->wq.lock);
     mutex_unlock(m);
-    int r = wq_wait_timeout(&cv->wq, timeout_us);
+    int r = wait_locked(&cv->wq, timeout_us, false, f);
     mutex_lock(m);
     return r;
 }
@@ -384,7 +375,7 @@ void evf_clear(struct event_flags *e, uint32_t bits)
 int evf_wait(struct event_flags *e, uint32_t mask, bool wait_all, bool auto_clear,
              uint32_t *out, ktime_t timeout_us)
 {
-    ktime_t deadline = timeout_us > 0 ? ktime_get_us() + timeout_us : 0;
+    ktime_t deadline = ktime_deadline_us(timeout_us);
     for (;;) {
         uint32_t f = spin_lock_irqsave(&e->lock);
         uint32_t b = e->bits;
@@ -395,20 +386,24 @@ int evf_wait(struct event_flags *e, uint32_t mask, bool wait_all, bool auto_clea
             spin_unlock_irqrestore(&e->lock, f);
             return 0;
         }
-        spin_unlock_irqrestore(&e->lock, f);
-        if (deadline && ktime_get_us() >= deadline) return -ETIMEDOUT;
-        ktime_t w = deadline ? MIN((ktime_t)5000, deadline - ktime_get_us()) : 5000;
-        (void)wq_wait_timeout(&e->wq, w);
+        ktime_t delay = wait_slice(deadline, 5000);
+        if (delay <= 0) { spin_unlock_irqrestore(&e->lock, f); return -ETIMEDOUT; }
+        wait_guarded(&e->wq, &e->lock, f, delay);
     }
 }
 
 /* Completion */
 void comp_init(struct completion *c) { c->done = 0; wq_init(&c->wq); spin_init(&c->lock); }
-void comp_reinit(struct completion *c) { c->done = 0; }
+void comp_reinit(struct completion *c)
+{
+    uint32_t f = spin_lock_irqsave(&c->lock);
+    c->done = 0;
+    spin_unlock_irqrestore(&c->lock, f);
+}
 void comp_complete(struct completion *c)
 {
     uint32_t f = spin_lock_irqsave(&c->lock);
-    c->done++;
+    if (c->done < UINT32_MAX / 2u) c->done++;
     spin_unlock_irqrestore(&c->lock, f);
     wq_wake_one(&c->wq);
 }
@@ -421,7 +416,7 @@ void comp_complete_all(struct completion *c)
 }
 int comp_wait_timeout(struct completion *c, ktime_t timeout_us)
 {
-    ktime_t deadline = timeout_us > 0 ? ktime_get_us() + timeout_us : 0;
+    ktime_t deadline = ktime_deadline_us(timeout_us);
     for (;;) {
         uint32_t f = spin_lock_irqsave(&c->lock);
         if (c->done > 0) {
@@ -429,10 +424,9 @@ int comp_wait_timeout(struct completion *c, ktime_t timeout_us)
             spin_unlock_irqrestore(&c->lock, f);
             return 0;
         }
-        spin_unlock_irqrestore(&c->lock, f);
-        if (deadline && ktime_get_us() >= deadline) return -ETIMEDOUT;
-        ktime_t w = deadline ? MIN((ktime_t)5000, deadline - ktime_get_us()) : 5000;
-        (void)wq_wait_timeout(&c->wq, w);
+        ktime_t delay = wait_slice(deadline, 5000);
+        if (delay <= 0) { spin_unlock_irqrestore(&c->lock, f); return -ETIMEDOUT; }
+        wait_guarded(&c->wq, &c->lock, f, delay);
     }
 }
 
@@ -447,7 +441,7 @@ void kbar_init(struct kbarrier *b, uint32_t count)
 }
 int kbar_wait(struct kbarrier *b, ktime_t timeout_us)
 {
-    ktime_t deadline = timeout_us > 0 ? ktime_get_us() + timeout_us : 0;
+    ktime_t deadline = ktime_deadline_us(timeout_us);
     uint32_t f = spin_lock_irqsave(&b->lock);
     uint32_t my_gen = b->gen;
     b->waiting++;
@@ -458,11 +452,17 @@ int kbar_wait(struct kbarrier *b, ktime_t timeout_us)
         wq_wake_all(&b->wq);
         return 1;
     }
-    spin_unlock_irqrestore(&b->lock, f);
     while (b->gen == my_gen) {
-        if (deadline && ktime_get_us() >= deadline) return -ETIMEDOUT;
-        (void)wq_wait_timeout(&b->wq, 5000);
+        ktime_t delay = wait_slice(deadline, 5000);
+        if (delay <= 0) {
+            b->waiting--;
+            spin_unlock_irqrestore(&b->lock, f);
+            return -ETIMEDOUT;
+        }
+        wait_guarded(&b->wq, &b->lock, f, delay);
+        f = spin_lock_irqsave(&b->lock);
     }
+    spin_unlock_irqrestore(&b->lock, f);
     return 0;
 }
 

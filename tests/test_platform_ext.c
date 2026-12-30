@@ -677,6 +677,9 @@ int main(void)
         uint8_t rbuf[8];
         struct dyad_spsc_ring rg;
         struct dyad_sg_seg segs[2];
+        assert(spsc_ring_init(&rg, rbuf, sizeof(rbuf), 5u, 2u) == -EINVAL);
+        assert(spsc_ring_init(&rg, rbuf, sizeof(rbuf), 0, 0) == 0);
+        assert(spsc_ring_commit_write(&rg, sizeof(rbuf) - 1) == 0 && spsc_ring_above_hi(&rg));
         assert(spsc_ring_init(&rg, rbuf, sizeof(rbuf), 2u, 5u) == 0);
         assert(spsc_ring_get_write_segs(&rg, 5u, segs) == 1 && segs[0].len == 5u);
         assert(spsc_ring_commit_write(&rg, 5u) == 0 && spsc_ring_above_hi(&rg));
@@ -720,7 +723,12 @@ int main(void)
                div == 1u && act == UINT32_MAX);
         struct dyad_pwm_sol ps;
         assert(pwm_solve_cfg(80000000u, 20000u, 255u, 65535u, &ps) == 0 && ps.period_ticks == 4000u && ps.eff_bits >= 11u);
+        assert(pwm_solve_cfg(UINT32_MAX, 1, 10, UINT32_MAX - 1, &ps) == 0 && ps.div_num == 2);
+        assert(pcnt_calc_hz(INT32_MIN, 1000000) == 0x80000000u);
+        assert(pcnt_calc_hz(INT32_MIN, 1) == UINT32_MAX);
+        assert(adc_raw_to_mv(1, 1, INT32_MAX, 1) == INT32_MAX);
         struct dyad_i2s_clk_sol is;
+        assert(i2s_solve_clock(80000000, UINT32_MAX, 16, 2, 256, &is) == -ERANGE);
         assert(i2s_solve_clock(80000000u, 48000u, 16u, 2u, 256u, &is) == 0 && is.mclk_hz == 12288000u);
         assert(uart_solve_baud(80000000u, 115200u, &div, &df, &act, &ppm) == 0 && act > 115000u && act < 115400u);
         assert(uart_solve_baud(80000000u, 1200u, NULL, NULL, NULL, NULL) == -ERANGE);

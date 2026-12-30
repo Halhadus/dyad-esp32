@@ -3,6 +3,23 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [0.9.010] - 2026-12-30
+
+- Add host file downloads and compare upload/download bytes in QEMU.
+- Reuse validated FAT32 cluster traversal for sequential reads and preserve the offset after partial reads.
+- Skip LittleFS storage accounting probes for ordinary read-only opens and share VFS path authorization logic.
+- Keep event subscription table selection and slot allocation atomic across concurrent opens and closes.
+- Serialize wait queue entry with predicate checks, account for barrier timeouts and include timed blockers in scheduler wake estimates.
+- Share saturating deadlines across scheduler, IPC, VFS and fence waits.
+- Fix pipeline ring thresholds and wrapped transfers. Copy IPC ring data in contiguous spans.
+- Count overwritten log bytes across partial and oversized writes and batch RTC tail copies.
+- Use native 32-bit slab bitmaps, reduce GPIO status stack usage and visit only pending GPIO interrupts.
+- Bound ADC, PWM, RMT, PCNT and I2S calculations and avoid rounding down DMA transfer time or exceeding the requested SPI session rate.
+- Let host log reads use the frame payload and retain cursor continuity across log clears.
+- Allocate IRQ state per UIO device on demand and close the IRQ check-to-wait race.
+- Serialize GDMA handle updates, reject truncated chains and bound UART host response bursts.
+- Share SDK benchmark helpers, run all seven standalone module suites locally and check the flash layout in host tests.
+
 ## [0.9.009] - 2026-12-30
 
 - Run the LittleFS engine from flash to reclaim IRAM. Keep cache-sensitive flash operations in IRAM.

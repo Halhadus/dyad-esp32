@@ -1269,7 +1269,9 @@ static ssize_t gdma_read(void *priv, struct vfs_file *f, void *buf, size_t n)
 #include <uapi/dyad/ioctl.h>
 
 int gdma_bench_concurrent(size_t bytes, uint32_t *out_us);
-static struct dyad_dma_chan_handle *g_dma_handles = NULL; /* lazy 4 B BSS */
+static struct dyad_dma_chan_handle *g_dma_handles;
+static struct mutex gdma_handle_lock;
+static int gdma_handle_ioctl(uint32_t cmd, struct dyad_gdma_req *r);
 
 static XIP_TEXT int gdma_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void *arg)
 {
@@ -1287,6 +1289,15 @@ static XIP_TEXT int gdma_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, voi
     if (cmd == DYAD_GDMA_CANCEL)
         return gdma_async_cancel(r->req_id);
     if (r->ch >= GDMA_MAX_CH) return -EINVAL;
+    int rc = mutex_lock_timeout(&gdma_handle_lock, 0);
+    if (rc < 0) return rc;
+    rc = gdma_handle_ioctl(cmd, r);
+    mutex_unlock(&gdma_handle_lock);
+    return rc;
+}
+
+static XIP_TEXT int gdma_handle_ioctl(uint32_t cmd, struct dyad_gdma_req *r)
+{
     if (!g_dma_handles) {
         g_dma_handles = kzalloc(sizeof(*g_dma_handles) * GDMA_MAX_CH, MEM_INTERNAL);
         if (!g_dma_handles) return -ENOMEM;
@@ -1296,7 +1307,7 @@ static XIP_TEXT int gdma_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, voi
     switch (cmd) {
     case DYAD_GDMA_CHAIN: {
         uint32_t n = r->ndesc ? r->ndesc : 1u;
-        if (n > 8u) return -EINVAL;
+        if (n > 8u || r->bytes % n) return -EINVAL;
         struct dyad_dma_chain_desc chain[8];
         uintptr_t addrs[8]; uint32_t lens[8];
         uint32_t chunk = r->bytes ? (r->bytes / n) : 64u;
@@ -1318,6 +1329,7 @@ static XIP_TEXT int gdma_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, voi
         kfree(buf);
         if (vrc < 0) return vrc;
         h->total_bytes = (uint32_t)tot;
+        h->done_bytes = h->done_descs = 0;
         r->descs_done = (uint32_t)built;
         return built;
     }
@@ -1413,6 +1425,7 @@ static const struct dev_ops gdma_ops = { .read = gdma_read, .ioctl = gdma_ioctl 
 
 static int gdma_dev_init(void)
 {
+    mutex_init(&gdma_handle_lock);
     for (int i = 0; i < GDMA_MAX_CH; i++) {
         comp_init(&rx_done[i]);
         comp_init(&tx_done[i]);

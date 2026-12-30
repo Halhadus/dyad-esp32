@@ -94,6 +94,9 @@ int main(void)
     assert(hwsess_step(xs, 30, 40, &o0, &o1) == 1 && o0 == 3u); /* completed */
     assert(hwsess_destroy(xs, 30) == 0);
 
+    assert(hwsess_create(HWSESS_TRIGGERED, h2, 0u, 0u, 0x80000000u, 30, &xs) == 0);
+    assert(hwsess_step(xs, 30, INT32_MIN, &o0, &o1) == 1);
+    assert(hwsess_destroy(xs, 30) == 0);
     assert(hwsess_create(HWSESS_PREPOST_TRIG, h2, 0u, 2u, 100u, 30, &xs) == 0);
     assert(hwsess_step(xs, 30, 50, &o0, &o1) == 0);
     assert(hwsess_step(xs, 30, 120, &o0, &o1) == 0); /* armed -> triggered, 2 post left */

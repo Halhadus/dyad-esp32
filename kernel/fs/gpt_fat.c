@@ -584,10 +584,17 @@ static int fat32_lookup(const struct fat32_mnt *m, const char *path, uint32_t *c
     return -ENOENT;
 }
 
+struct fat32_cursor {
+    uint32_t index, clus, fast;
+    bool fast_eoc;
+};
+
 struct fat32_fd {
     struct fat32_mnt *mnt;
     uint32_t clus;
     uint32_t size;
+    struct fat32_cursor cursor;
+    struct mutex pos_lock;
 };
 
 static int fat32_vfs_open(struct vfs_mount *mnt, struct vfs_file *f, const char *path, int flags, int mode)
@@ -608,11 +615,14 @@ static int fat32_vfs_open(struct vfs_mount *mnt, struct vfs_file *f, const char 
     uint32_t clus = 0, sz = 0; bool is_dir = false;
     int r = fat32_lookup(m, path, &clus, &sz, &is_dir);
     if (r < 0) goto err_ref;
+    if ((flags & DYAD_O_DIRECTORY) && !is_dir) { r = -ENOTDIR; goto err_ref; }
     struct fat32_fd *fd = kmalloc(sizeof(*fd), MEM_KERNEL);
     if (!fd) { r = -ENOMEM; goto err_ref; }
     fd->mnt = m;
     fd->clus = clus;
     fd->size = sz;
+    fd->cursor = (struct fat32_cursor){ .clus = clus, .fast = clus };
+    mutex_init(&fd->pos_lock);
     f->is_dir = is_dir;
     f->priv = fd;
     f->pos = 0;
@@ -646,54 +656,57 @@ static int fat32_vfs_close(struct vfs_file *f)
     return 0;
 }
 
+static ssize_t fat32_read_locked(struct vfs_file *f, struct fat32_fd *fd, void *buf, size_t n)
+{
+    if (f->pos < 0 || !fd->mnt) return -EINVAL;
+    if (!n || (uint64_t)f->pos >= fd->size) return 0;
+    struct fat32_mnt *m = fd->mnt;
+    uint32_t pos = (uint32_t)f->pos;
+    size_t rem = MIN(n, (size_t)(fd->size - pos));
+    uint32_t clus_bytes = (uint32_t)m->info.sec_per_clus * 512u;
+    struct fat32_cursor cur = fd->cursor;
+    if (pos / clus_bytes < cur.index) cur = (struct fat32_cursor){ .clus = fd->clus, .fast = fd->clus };
+    uint8_t sec[512];
+    size_t done = 0;
+    int error = 0;
+    while (done < rem) {
+        uint32_t index = pos / clus_bytes;
+        while (cur.index < index) {
+            error = fat32_chain_step_checked(m, &cur.clus, &cur.fast, &cur.fast_eoc);
+            if (error) goto finish;
+            cur.index++;
+        }
+        if (cur.clus < 2u) { error = -EBADMSG; break; }
+        fd->cursor = cur;
+        uint32_t in_clus = pos % clus_bytes;
+        uint32_t lba = fat32_clus_to_lba(&m->info, cur.clus) + in_clus / 512u;
+        if (blk_read_generation(m->blk_id, m->generation, lba, 1u, sec) < 0) { error = -EIO; break; }
+        uint32_t off = in_clus % 512u;
+        size_t take = MIN(rem - done, sizeof(sec) - off);
+        memcpy((uint8_t *)buf + done, sec + off, take);
+        done += take;
+        pos += (uint32_t)take;
+    }
+finish:
+    f->pos += (off_t)done;
+    return done ? (ssize_t)done : (error > 0 ? -EBADMSG : error);
+}
+
 static ssize_t fat32_vfs_read(struct vfs_file *f, void *buf, size_t n)
 {
     if (f->is_dir) return -EISDIR;
     struct fat32_fd *fd = f->priv;
-    if (!fd || !buf || f->pos < 0 || !fd->mnt) return -EINVAL;
-    struct fat32_mnt *m = fd->mnt;
-    if ((uint64_t)f->pos >= (uint64_t)fd->size) return 0;
-    size_t rem = MIN(n, (size_t)(fd->size - (uint32_t)f->pos));
-    uint32_t clus_bytes = (uint32_t)m->info.sec_per_clus * 512u;
-    uint32_t skip_clus = (uint32_t)f->pos / clus_bytes;
-    uint32_t in_clus = (uint32_t)f->pos % clus_bytes;
-    uint32_t c = fd->clus;
-    uint32_t fast = fd->clus;
-    bool fast_eoc = false;
-    for (uint32_t i = 0; i < skip_clus; i++) {
-        int nr = fat32_chain_step_checked(m, &c, &fast, &fast_eoc);
-        if (nr == 1) return -EBADMSG; /* premature EOC before declared file size */
-        if (nr < 0) return nr;
-    }
-    uint8_t sec[512];
-    size_t done = 0;
-    while (done < rem) {
-        if (c < 2u) return done ? (ssize_t)done : -EBADMSG;
-        uint32_t lba0 = fat32_clus_to_lba(&m->info, c);
-        uint32_t s = in_clus / 512u;
-        uint32_t soff = in_clus % 512u;
-        for (; s < m->info.sec_per_clus && done < rem; s++) {
-            if (blk_read_generation(m->blk_id, m->generation, lba0 + s, 1u, sec) < 0) return done ? (ssize_t)done : -EIO;
-            size_t take = MIN(rem - done, (size_t)(512u - soff));
-            memcpy((uint8_t *)buf + done, sec + soff, take);
-            done += take;
-            soff = 0;
-        }
-        in_clus = 0;
-        if (done >= rem) break;
-        int nr = fat32_chain_step_checked(m, &c, &fast, &fast_eoc);
-        if (nr == 1) return done ? (ssize_t)done : -EBADMSG; /* premature EOC */
-        if (nr < 0) return done ? (ssize_t)done : nr;
-    }
-    f->pos += (off_t)done;
-    return (ssize_t)done;
+    if (!fd || (n && !buf)) return -EINVAL;
+    mutex_lock(&fd->pos_lock);
+    ssize_t r = fat32_read_locked(f, fd, buf, n);
+    mutex_unlock(&fd->pos_lock);
+    return r;
 }
 
-static int fat32_vfs_getdents(struct vfs_file *f, struct dyad_dirent *buf, size_t n)
+static int fat32_getdents_locked(struct vfs_file *f, struct fat32_fd *fd, struct dyad_dirent *buf, size_t n)
 {
-    if (!f->is_dir) return -ENOTDIR;
-    struct fat32_fd *fd = f->priv;
-    if (!fd || !buf || n < sizeof(*buf) || f->pos < 0 || !fd->mnt) return -EINVAL;
+    if (f->pos < 0 || !fd->mnt) return -EINVAL;
+    if ((uint64_t)f->pos > UINT32_MAX) return 0;
     struct fat32_mnt *m = fd->mnt;
     int max = (int)(n / sizeof(*buf));
     int written = 0;
@@ -731,6 +744,17 @@ done_dir:
     return written * (int)sizeof(*buf);
 }
 
+static int fat32_vfs_getdents(struct vfs_file *f, struct dyad_dirent *buf, size_t n)
+{
+    if (!f->is_dir) return -ENOTDIR;
+    struct fat32_fd *fd = f->priv;
+    if (!fd || !buf || n < sizeof(*buf)) return -EINVAL;
+    mutex_lock(&fd->pos_lock);
+    int r = fat32_getdents_locked(f, fd, buf, n);
+    mutex_unlock(&fd->pos_lock);
+    return r;
+}
+
 static int fat32_vfs_fstat(struct vfs_file *f, struct dyad_stat *st)
 {
     if (!st) return -EINVAL;
@@ -761,19 +785,16 @@ static int fat32_vfs_stat(struct vfs_mount *mnt, const char *path, struct dyad_s
 static off_t fat32_vfs_lseek(struct vfs_file *f, off_t off, int whence)
 {
     struct fat32_fd *fd = f->priv;
-    if (whence == DYAD_SEEK_SET && off >= 0) return (f->pos = off);
-    if (whence == DYAD_SEEK_CUR) {
-        if ((off > 0 && f->pos > INT64_MAX - off) ||
-            (off < 0 && (uint64_t)f->pos < (uint64_t)0 - (uint64_t)off)) return -EINVAL;
-        return (f->pos += off);
-    }
-    if (whence == DYAD_SEEK_END && fd) {
-        off_t sz = (off_t)fd->size;
-        if ((off > 0 && sz > INT64_MAX - off) ||
-            (off < 0 && (uint64_t)sz < (uint64_t)0 - (uint64_t)off)) return -EINVAL;
-        return (f->pos = sz + off);
-    }
-    return -EINVAL;
+    if (!fd) return -EINVAL;
+    mutex_lock(&fd->pos_lock);
+    off_t base = whence == DYAD_SEEK_SET ? 0 :
+                 whence == DYAD_SEEK_CUR ? f->pos :
+                 whence == DYAD_SEEK_END ? (off_t)fd->size : -1;
+    off_t result = -EINVAL;
+    if (base >= 0 && off >= -base && off <= INT64_MAX - base)
+        result = f->pos = base + off;
+    mutex_unlock(&fd->pos_lock);
+    return result;
 }
 
 static const struct vfs_ops fat32_vfs_ops = {

@@ -24,6 +24,15 @@ struct clocksource_info {
 void     time_init(void);
 void     time_init_local(void);
 ktime_t  ktime_get_us(void);
+
+/* A zero deadline means no timer. Saturate long relative waits. */
+static inline ktime_t ktime_deadline_us(ktime_t delay)
+{
+    if (delay <= 0) return 0;
+    ktime_t now = ktime_get_us();
+    return now + MIN(delay, INT64_MAX - now);
+}
+
 uint64_t ktime_get_ms(void);
 int64_t  ktime_get_realtime_ns(void);
 int      ktime_set_realtime_ns(int64_t ns);

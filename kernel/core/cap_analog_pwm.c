@@ -16,7 +16,7 @@ int adc_eval_thresh(struct dyad_adc_thresh_state *t, uint16_t sample)
 
 uint32_t adc_oversample_avg(const uint16_t *samples, size_t n, uint8_t shift)
 {
-    if (!samples || !n) return 0u;
+    if (!samples || !n || shift >= 64u) return 0u;
     uint64_t sum = 0u;
     for (size_t i = 0; i < n; i++) sum += samples[i];
     return shift ? (uint32_t)(sum >> shift) : (uint32_t)(sum / n);
@@ -26,12 +26,12 @@ uint32_t adc_oversample_avg(const uint16_t *samples, size_t n, uint8_t shift)
 int touch_step(struct dyad_touch_state *ts, uint32_t raw, uint64_t now_us)
 {
     if (!ts) return -EINVAL;
-    ts->filtered = (ts->filtered * 3u + raw) / 4u;
+    ts->filtered = (uint32_t)(((uint64_t)ts->filtered * 3u + raw) / 4u);
     ts->last_ts_us = now_us;
     if (!ts->baseline) ts->baseline = raw;
     uint32_t diff = ts->baseline > ts->filtered ? (ts->baseline - ts->filtered) : 0u;
     if (!ts->touched && diff >= ts->thresh) { ts->touched = 1u; return 1; }
-    if (ts->touched && diff + ts->hyst < ts->thresh) { ts->touched = 0u; return -1; }
+    if (ts->touched && (uint64_t)diff + ts->hyst < ts->thresh) { ts->touched = 0u; return -1; }
     return 0;
 }
 
@@ -57,10 +57,10 @@ int ledc_fade_step(int32_t cur_duty, int32_t target_duty, int32_t step, int32_t 
 {
     if (!next_out || step <= 0) return -EINVAL;
     if (cur_duty < target_duty) {
-        int32_t n = cur_duty + step;
+        int64_t n = (int64_t)cur_duty + step;
         *next_out = n > target_duty ? target_duty : n;
     } else if (cur_duty > target_duty) {
-        int32_t n = cur_duty - step;
+        int64_t n = (int64_t)cur_duty - step;
         *next_out = n < target_duty ? target_duty : n;
     } else {
         *next_out = cur_duty;
@@ -109,7 +109,7 @@ int rmt_alloc_blocks(uint8_t *used_mask, uint8_t need_blocks, uint8_t max_blocks
 
 void rmt_free_blocks(uint8_t *used_mask, uint8_t start, uint8_t count)
 {
-    if (!used_mask || start >= 8u || count == 0u) return;
+    if (!used_mask || start >= 8u || !count || count > 8u - start) return;
     uint8_t m = (uint8_t)(((1u << count) - 1u) << start);
     *used_mask &= (uint8_t)~m;
 }
@@ -118,7 +118,10 @@ void rmt_free_blocks(uint8_t *used_mask, uint8_t start, uint8_t count)
 uint32_t i2s_latency_us(uint32_t period_frames, uint32_t periods, uint32_t rate_hz)
 {
     if (!rate_hz) return 0u;
-    return (uint32_t)(((uint64_t)period_frames * (uint64_t)periods * 1000000ull) / rate_hz);
+    uint64_t frames = (uint64_t)period_frames * periods;
+    if (frames > UINT64_MAX / 1000000u) return UINT32_MAX;
+    uint64_t us = frames * 1000000u / rate_hz;
+    return (uint32_t)MIN(us, UINT32_MAX);
 }
 
 int i2s_on_xrun(struct dyad_i2s_stream_st *st)

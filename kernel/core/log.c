@@ -16,7 +16,7 @@ extern bool usb_cdc_is_raw(void);
 extern bool host_channel_is_binary(bool uart);
 
 static char log_ring[CONFIG_LOG_RING_SIZE];
-static size_t log_head = 0;
+static size_t log_head, log_used;
 static spinlock_t log_lock = SPINLOCK_INIT;
 static bool klog_uart0_en = true;
 static bool klog_usb_en = (CONFIG_USB_LOG_MIRROR != 0);
@@ -184,7 +184,7 @@ void klog_get_console(bool *uart0_en, bool *usb_en)
 void klog_clear(void)
 {
     uint32_t f = spin_lock_irqsave(&log_lock);
-    log_head = 0;
+    log_used = 0;
     klog_dropped = 0;
     klog_total = 0;
     memset(klog_lvl_cnt, 0, sizeof(klog_lvl_cnt));
@@ -198,10 +198,13 @@ static void rtc_tail_push(const char *s, size_t n)
         rtc_log.head = 0;
         memset(rtc_log.buf, 0, sizeof(rtc_log.buf));
     }
-    for (size_t i = 0; i < n; i++) {
-        rtc_log.buf[rtc_log.head % CONFIG_LOG_RTC_TAIL] = s[i];
-        rtc_log.head++;
-    }
+    size_t keep = MIN(n, sizeof(rtc_log.buf));
+    size_t pos = (rtc_log.head + n - keep) % sizeof(rtc_log.buf);
+    size_t first = MIN(keep, sizeof(rtc_log.buf) - pos);
+    s += n - keep;
+    memcpy(rtc_log.buf + pos, s, first);
+    if (keep > first) memcpy(rtc_log.buf, s + first, keep - first);
+    rtc_log.head += (uint32_t)n;
 }
 
 size_t klog_rtc_tail_read(char *buf, size_t n)
@@ -210,8 +213,10 @@ size_t klog_rtc_tail_read(char *buf, size_t n)
     uint32_t head = rtc_log.head;
     size_t avail = MIN((size_t)head, MIN(n, (size_t)CONFIG_LOG_RTC_TAIL));
     size_t start = (size_t)head - avail;
-    for (size_t i = 0; i < avail; i++)
-        buf[i] = rtc_log.buf[(start + i) % CONFIG_LOG_RTC_TAIL];
+    size_t pos = start % sizeof(rtc_log.buf);
+    size_t first = MIN(avail, sizeof(rtc_log.buf) - pos);
+    memcpy(buf, rtc_log.buf + pos, first);
+    if (avail > first) memcpy(buf + first, rtc_log.buf, avail - first);
     return avail;
 }
 
@@ -228,20 +233,20 @@ void klog_write_raw(const char *s, size_t n)
     const char *orig_s = s;
     size_t orig_n = n;
     uint32_t f = spin_lock_irqsave(&log_lock);
+    size_t added = MIN(n, CONFIG_LOG_RING_SIZE - log_used);
+    log_used += added;
+    klog_dropped += (uint32_t)(n - added);
     if (n > CONFIG_LOG_RING_SIZE) {
-        klog_dropped += (uint32_t)(n - CONFIG_LOG_RING_SIZE);
         s += n - CONFIG_LOG_RING_SIZE;
         log_head += n - CONFIG_LOG_RING_SIZE;
         n = CONFIG_LOG_RING_SIZE;
-    } else if (log_head >= CONFIG_LOG_RING_SIZE && n > 0) {
-        klog_dropped += (uint32_t)n;
     }
     size_t pos = log_head % CONFIG_LOG_RING_SIZE;
     size_t first = MIN(n, CONFIG_LOG_RING_SIZE - pos);
     memcpy(log_ring + pos, s, first);
     if (n > first) memcpy(log_ring, s + first, n - first);
     log_head += n;
-    rtc_tail_push(s, n);
+    rtc_tail_push(orig_s, orig_n);
     bool tx_uart = klog_uart0_en;
     bool tx_usb = klog_usb_en;
     spin_unlock_irqrestore(&log_lock, f);
@@ -257,9 +262,7 @@ size_t klog_read(size_t *cursor, char *buf, size_t n)
     uint32_t f = spin_lock_irqsave(&log_lock);
     size_t head = log_head;
     size_t cur = *cursor;
-    if (cur > head) cur = head;
-    if (head - cur > CONFIG_LOG_RING_SIZE)
-        cur = head - CONFIG_LOG_RING_SIZE;
+    if (head - cur > log_used) cur = head - log_used;
     size_t avail = MIN(head - cur, n);
     if (avail) {
         size_t pos = cur % CONFIG_LOG_RING_SIZE;
@@ -276,7 +279,7 @@ size_t klog_snapshot_tail(char *buf, size_t max)
 {
     if (!buf || !max) return 0;
     size_t head = log_head;
-    size_t avail = MIN(head, MIN(max, (size_t)CONFIG_LOG_RING_SIZE));
+    size_t avail = MIN(log_used, max);
     size_t start = head - avail;
     size_t pos = start % CONFIG_LOG_RING_SIZE;
     size_t first = MIN(avail, CONFIG_LOG_RING_SIZE - pos);
@@ -291,7 +294,7 @@ void klog_get_stats(struct dyad_log_stats *out)
     uint32_t f = spin_lock_irqsave(&log_lock);
     out->total_logged = klog_total;
     out->dropped = klog_dropped;
-    out->ring_bytes = (uint32_t)MIN(log_head, (size_t)CONFIG_LOG_RING_SIZE);
+    out->ring_bytes = (uint32_t)log_used;
     out->ring_cap = CONFIG_LOG_RING_SIZE;
     memcpy(out->level_counts, klog_lvl_cnt, sizeof(klog_lvl_cnt));
     out->subsys_mask = klog_subsys_mask;

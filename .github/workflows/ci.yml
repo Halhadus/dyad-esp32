@@ -92,29 +92,6 @@ jobs:
         run: python3 -m pip install -r requirements.txt
       - name: Run core unit test suites
         run: ./dyad test
-      - name: Compile and run standalone module tests
-        run: |
-          set -euo pipefail
-          CC="${CC:-gcc}"
-          COMMON=(-std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -Iinclude -Ikernel/include)
-          for t in test_hw_obj test_core_subsystems test_hw_periph test_hw_media test_ext4 test_hw_coreext test_hw_abi9; do
-            src="tests/${t}.c"
-            if [ -f "$src" ]; then
-              echo "=== Building & running ${t} ==="
-              extra=""
-              case "$t" in
-                test_hw_obj)          extra="kernel/core/hw_obj.c" ;;
-                test_core_subsystems) extra="kernel/core/rt_sync.c kernel/core/hw_bus.c kernel/core/hw_sec.c kernel/core/hw_ctl.c" ;;
-                test_hw_periph)       extra="kernel/core/hw_periph.c" ;;
-                test_hw_media)        extra="kernel/core/hw_media.c" ;;
-                test_ext4)            extra="kernel/core/hw_pwr.c kernel/core/hw_crypto.c kernel/core/hw_ioext.c kernel/core/hw_busext.c" ;;
-                test_hw_coreext)      extra="kernel/core/hw_coreext.c" ;;
-                test_hw_abi9)         extra="kernel/core/hw_abi9.c" ;;
-              esac
-              $CC "${COMMON[@]}" "$src" $extra -o "tests/${t}"
-              "./tests/${t}"
-            fi
-          done
 
   xtensa-build:
     name: Xtensa ESP32-S3 Build & QEMU Smoke

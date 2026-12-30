@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import binascii
 import argparse, errno, struct, sys, time
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 HOST_MAGIC0 = 0xA5
 HOST_MAGIC1 = 0x5A
@@ -20,6 +23,7 @@ HC_PM_DELAY   = 0x0c
 HC_CRASH      = 0x0d
 USB_MODES = ("cdc", "hid", "msc", "vendor")
 HC_FS_OPEN    = 0x10
+HC_FS_READ    = 0x11
 HC_FS_WRITE   = 0x12
 HC_FS_CLOSE   = 0x13
 HC_FS_UNLINK  = 0x15
@@ -31,11 +35,18 @@ HC_EXEC_MIGRATABLE = 0x25
 HC_EXEC_PROTECTED = 0x26
 HC_LINK_STATS = 0x40
 
+HOST_PAYLOAD_MAX = 1272
+FS_CHUNK_SIZE = 1024
+O_RDONLY = 0x0000
+O_WRONLY = 0x0001
+O_CREAT = 0x0200
+O_TRUNC = 0x0400
+
 def crc16_ccitt(data: bytes, crc: int = 0) -> int:
     return binascii.crc_hqx(data, crc)
 
 def frame(cmd: int, payload: bytes = b"") -> bytes:
-    if len(payload) > 1272: raise ValueError("payload too large")
+    if len(payload) > HOST_PAYLOAD_MAX: raise ValueError("payload too large")
     hdr = struct.pack("<BBBBH", HOST_MAGIC0, HOST_MAGIC1, cmd, 0, len(payload))
     crc = crc16_ccitt(hdr + payload)
     return hdr + payload + struct.pack("<H", crc)
@@ -73,7 +84,7 @@ def xfer(ser, cmd: int, payload: bytes = b""):
         raise RuntimeError("response frame not found")
     hdr = prefix + read_exact(ser, 4)
     rcmd, flags, plen = struct.unpack("<BBH", hdr[2:6])
-    if rcmd != cmd or not flags & 0x80 or plen > 1272:
+    if rcmd != cmd or not flags & 0x80 or plen > HOST_PAYLOAD_MAX:
         raise RuntimeError("invalid response metadata")
     data = read_exact(ser, plen)
     got = struct.unpack("<H", read_exact(ser, 2))[0]
@@ -83,25 +94,63 @@ def xfer(ser, cmd: int, payload: bytes = b""):
         raise DeviceError(cmd, error)
     return rcmd, flags, data
 
-def upload(ser, source, remote):
-    if not remote or len(remote.encode()) > 95 or "\0" in remote: raise ValueError("invalid remote path")
-    _, _, data = xfer(ser, HC_FS_OPEN, struct.pack("<i", 0x0601) + remote.encode())
+def encode_path(path):
+    encoded = path.encode()
+    if not encoded or len(encoded) > 95 or b"\0" in encoded:
+        raise ValueError("invalid remote path")
+    return encoded
+
+@contextmanager
+def remote_file(ser, path, flags):
+    _, _, data = xfer(ser, HC_FS_OPEN, struct.pack("<i", flags) + encode_path(path))
     fd = struct.unpack("<i", data)[0]
-    if fd < 0: raise IOError(f"open failed: {fd}")
-    sent = 0
+    if fd < 0:
+        raise IOError(f"open failed: {fd}")
+    handle = struct.pack("<i", fd)
     try:
-        while chunk := source.read(1024):
-            _, _, data = xfer(ser, HC_FS_WRITE, struct.pack("<i", fd) + chunk)
-            if struct.unpack("<i", data)[0] != len(chunk): raise IOError("short filesystem write")
-            sent += len(chunk)
+        yield handle
     except BaseException:
         try:
-            xfer(ser, HC_FS_CLOSE, struct.pack("<i", fd))
+            xfer(ser, HC_FS_CLOSE, handle)
         except Exception:
             pass
         raise
-    xfer(ser, HC_FS_CLOSE, struct.pack("<i", fd))
+    else:
+        xfer(ser, HC_FS_CLOSE, handle)
+
+def upload(ser, source, remote):
+    sent = 0
+    with remote_file(ser, remote, O_WRONLY | O_CREAT | O_TRUNC) as handle:
+        while chunk := source.read(FS_CHUNK_SIZE):
+            _, _, result = xfer(ser, HC_FS_WRITE, handle + chunk)
+            if struct.unpack("<i", result)[0] != len(chunk):
+                raise IOError("short filesystem write")
+            sent += len(chunk)
     return sent
+
+def download(ser, remote, destination):
+    received = 0
+    with remote_file(ser, remote, O_RDONLY) as handle:
+        request = handle + struct.pack("<H", FS_CHUNK_SIZE)
+        while chunk := xfer(ser, HC_FS_READ, request)[2]:
+            if len(chunk) > FS_CHUNK_SIZE:
+                raise IOError("oversized filesystem read response")
+            if destination.write(chunk) != len(chunk):
+                raise IOError("short local write")
+            received += len(chunk)
+    return received
+
+def download_file(ser, remote, local):
+    path = Path(local)
+    out = NamedTemporaryFile(dir=path.parent, prefix=".dyad-download-", delete=False)
+    temp = Path(out.name)
+    try:
+        with out:
+            received = download(ser, remote, out)
+        temp.replace(path)
+        return received
+    finally:
+        temp.unlink(missing_ok=True)
 
 def pm_state(data):
     if len(data) < 64 or (len(data) - 32) % 32 != 0: raise ValueError("invalid PM snapshot size")
@@ -143,6 +192,9 @@ def main():
     up = sub.add_parser("upload")
     up.add_argument("local")
     up.add_argument("remote")
+    down = sub.add_parser("download")
+    down.add_argument("remote")
+    down.add_argument("local")
     ex = sub.add_parser("exec")
     ex.add_argument("path")
     ex.add_argument("--protected", action="store_true")
@@ -212,11 +264,12 @@ def main():
             with open(a.local, "rb") as source:
                 sent = upload(ser, source, a.remote)
             print(f"uploaded {sent} bytes -> {a.remote}")
+        elif a.cmd == "download":
+            received = download_file(ser, a.remote, a.local)
+            print(f"downloaded {received} bytes -> {a.local}")
         elif a.cmd == "exec":
-            if not a.path or len(a.path.encode()) > 95 or "\0" in a.path:
-                p.error("invalid executable path")
             command = HC_EXEC_PROTECTED if a.protected else HC_EXEC
-            _, fl, d = xfer(ser, command, a.path.encode())
+            _, fl, d = xfer(ser, command, encode_path(a.path))
             pid = struct.unpack("<i", d)[0]
             print(f"pid={pid} err={bool(fl & 0x40)}")
         elif a.cmd == "wait":
@@ -231,13 +284,11 @@ def main():
             else:
                 raise TimeoutError(f"process {a.pid} did not exit")
         elif a.cmd == "rm":
-            if not a.path or len(a.path.encode()) > 95 or "\0" in a.path:
-                p.error("invalid path")
-            _, fl, _ = xfer(ser, HC_FS_UNLINK, a.path.encode())
+            _, fl, _ = xfer(ser, HC_FS_UNLINK, encode_path(a.path))
             print(f"rm {a.path} err={bool(fl & 0x40)}")
 
 if __name__ == "__main__":
     try:
         main()
-    except (DeviceError, OSError) as exc:
+    except (DeviceError, OSError, ValueError) as exc:
         sys.exit(f"dyadctl: {exc}")

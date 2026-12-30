@@ -1,8 +1,20 @@
 CC := gcc
 CFLAGS := -O2 -fno-builtin -DHOST_TEST -Wall -Wextra -Wno-unused-parameter -I../include -I../kernel/include -std=gnu11
 
+MODULE_TESTS := test_hw_obj test_core_subsystems test_hw_periph test_hw_media test_ext4 test_hw_coreext test_hw_abi9
 .PHONY: all run clean
-all: test_kernel_subsystems test_vfs test_elf test_subsystems test_console_uio test_coproc_lazy test_coproc_eager test_platform_ext test_cap_ext test_comm_mmio test_timer_dma_mmio test_spi_mmio
+all: $(MODULE_TESTS) test_kernel_subsystems test_vfs test_elf test_subsystems test_console_uio test_coproc_lazy test_coproc_eager test_platform_ext test_cap_ext test_comm_mmio test_timer_dma_mmio test_spi_mmio test_fat32_read test_sync
+
+test_hw_obj: test_hw_obj.c ../kernel/core/hw_obj.c
+test_core_subsystems: test_core_subsystems.c ../kernel/core/rt_sync.c ../kernel/core/hw_bus.c ../kernel/core/hw_sec.c ../kernel/core/hw_ctl.c
+test_hw_periph: test_hw_periph.c ../kernel/core/hw_periph.c
+test_hw_media: test_hw_media.c ../kernel/core/hw_media.c
+test_ext4: test_ext4.c ../kernel/core/hw_pwr.c ../kernel/core/hw_crypto.c ../kernel/core/hw_ioext.c ../kernel/core/hw_busext.c
+test_hw_coreext: test_hw_coreext.c ../kernel/core/hw_coreext.c
+test_hw_abi9: test_hw_abi9.c ../kernel/core/hw_abi9.c
+
+$(MODULE_TESTS):
+	$(CC) $(CFLAGS) -o $@ $^
 
 test_kernel_subsystems: test_kernel_subsystems.c ../kernel/core/log.c ../kernel/core/trace.c ../kernel/core/devmodel.c \
 	../kernel/core/rgroup.c ../kernel/core/accel.c ../kernel/core/cap_sec_store.c ../kernel/mm/heap.c ../kernel/mm/slab.c \
@@ -38,16 +50,23 @@ test_comm_mmio: test_comm_mmio.c ../kernel/core/bus_proto.c ../kernel/core/cap_m
 	../kernel/drivers/can.c ../kernel/drivers/uhci.c ../kernel/arch/xtensa/regs.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter-out ../kernel/drivers/% %.h,$^)
 
+test_fat32_read: test_fat32_read.c ../kernel/fs/gpt_fat.c
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $<
+
 test_spi_mmio: test_spi_mmio.c ../kernel/drivers/spi.c ../kernel/arch/xtensa/regs.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $<
 
 test_timer_dma_mmio: test_timer_dma_mmio.c ../kernel/drivers/gptimer.c ../kernel/drivers/gdma.c ../kernel/arch/xtensa/regs.h ../kernel/arch/xtensa/wcl.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $<
 
+test_sync: test_sync.c ../kernel/sched/sync.c
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $^
+
 test_coproc_lazy test_coproc_eager: test_coproc.c ../kernel/sched/sched.c ../kernel/include/dyad/irq.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -DCONFIG_LAZY_COPROC=$(if $(findstring lazy,$@),1,0) -o $@ $<
 
 run: all
+	@set -e; for t in $(MODULE_TESTS); do ./$$t; done
 	./test_kernel_subsystems
 	./test_platform_ext
 	./test_cap_ext
@@ -58,10 +77,12 @@ run: all
 	./test_comm_mmio
 	./test_timer_dma_mmio
 	./test_spi_mmio
+	./test_fat32_read
+	./test_sync
 	./test_coproc_lazy
 	./test_coproc_eager
 	python3 test_boot.py
 	python3 test_tools.py
 
 clean:
-	rm -f test_kernel_subsystems test_platform_ext test_cap_ext test_vfs test_elf test_subsystems test_console_uio test_coproc_lazy test_coproc_eager test_comm_mmio test_timer_dma_mmio test_spi_mmio
+	rm -f $(MODULE_TESTS) test_kernel_subsystems test_platform_ext test_cap_ext test_vfs test_elf test_subsystems test_console_uio test_coproc_lazy test_coproc_eager test_comm_mmio test_timer_dma_mmio test_spi_mmio test_fat32_read test_sync

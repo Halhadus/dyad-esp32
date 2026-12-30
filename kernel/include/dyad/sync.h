@@ -81,6 +81,8 @@ int  wq_wake_n(struct wait_queue *wq, int max);
 void wq_wake_all(struct wait_queue *wq);
 int  wq_wait_timeout(struct wait_queue *wq, ktime_t timeout_us);
 int  wq_wait_interruptible(struct wait_queue *wq, ktime_t timeout_us);
+/* Caller holds wq->lock with IRQs disabled. Consumes the lock and restores flags. */
+int  wq_wait_interruptible_locked(struct wait_queue *wq, ktime_t timeout_us, uint32_t flags);
 
 /* Mutex with priority inheritance, optional recursion, ceiling, and deadlock tracking */
 struct mutex {

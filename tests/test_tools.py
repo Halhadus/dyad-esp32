@@ -4,6 +4,27 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import dyadctl
 
+def test_flash_layout():
+    import csv, re, secure_image
+    root = Path(__file__).resolve().parents[1]
+    with (root / "tools/partitions.csv").open() as f:
+        parts = {row[0]: (int(row[3], 0), int(row[4], 0)) for row in csv.reader(f, skipinitialspace=True)
+                 if row and not row[0].startswith("#")}
+    kernel, size = parts["kernel"]
+    fs, length = parts["rootfs"]
+    assert kernel + size == fs and fs + length == secure_image.FLASH_SIZE
+    assert (kernel, size, fs) == (secure_image.KERNEL_OFFSET, secure_image.KERNEL_SIZE, secure_image.ROOT_OFFSET)
+    def constants(path):
+        return {name: int(value, 16) for name, value in re.findall(r"^#define +([A-Z_0-9]+) +(0x[0-9a-fA-F]+)u?\b", (root / path).read_text(), re.M)}
+    stage = constants("stage0/main.c")
+    cfg = constants("kernel/include/dyad/config.h")
+    assert (stage["KERNEL_ADDR"], stage["KERNEL_SIZE"]) == parts["kernel"]
+    assert (cfg["CONFIG_KERNEL_ADDR"], cfg["CONFIG_KERNEL_SIZE"]) == parts["kernel"]
+    assert (cfg["CONFIG_FS_ADDR"], cfg["CONFIG_FS_SIZE"]) == parts["rootfs"]
+    assert cfg["CONFIG_STAGE0_MAX_SIZE"] == secure_image.STAGE0_LIMIT
+    assert (root / "VERSION").read_text().strip() in (root / "kernel/include/dyad/config.h").read_text()
+    print("[PASS] partition layout matches boot, kernel and secure image settings")
+
 def test_frame():
     f = dyadctl.frame(dyadctl.HC_PING, b"TEST")
     assert f[0] == 0xA5 and f[1] == 0x5A
@@ -65,6 +86,38 @@ def test_upload_close_error():
             raise AssertionError("upload hid the original write failure")
         assert xfer.call_args.args[1] == dyadctl.HC_FS_CLOSE
     print("[PASS] failed upload writes and finalization propagate to the caller")
+
+def test_download():
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    opened = (0, 0, struct.pack("<i", 3))
+    closed = (0, 0, struct.pack("<i", 0))
+    eof = (0, 0, b"")
+    with TemporaryDirectory() as folder:
+        path = Path(folder) / "file"
+        path.write_bytes(b"previous")
+        for replies in (
+            [opened, (0, 0, b"abc"), TimeoutError("read"), closed],
+            [opened, (0, 0, b"abc"), eof, TimeoutError("close")],
+        ):
+            with patch.object(dyadctl, "xfer", side_effect=replies) as rpc:
+                try:
+                    dyadctl.download_file(None, "/tmp/file", path)
+                except TimeoutError:
+                    pass
+                else:
+                    raise AssertionError("failed download reported success")
+                assert rpc.call_args.args[1] == dyadctl.HC_FS_CLOSE
+                assert path.read_bytes() == b"previous" and list(Path(folder).iterdir()) == [path]
+        payload = bytes(range(256)) * 4
+        with patch.object(dyadctl, "xfer", side_effect=[opened, (0, 0, payload), (0, 0, b"end"), eof, closed]) as rpc:
+            assert dyadctl.download_file(None, "/tmp/file", path) == len(payload) + 3
+            assert path.read_bytes() == payload + b"end"
+            assert rpc.call_args_list[1].args[2] == struct.pack("<iH", 3, len(payload))
+        with patch.object(dyadctl, "xfer", side_effect=[opened, eof, closed]):
+            assert dyadctl.download_file(None, "/tmp/file", path) == 0 and path.read_bytes() == b""
+    print("[PASS] download handles binary data, EOF, read failure and close failure")
 
 def test_elfs():
     apps = Path(__file__).resolve().parent.parent / "build" / "apps"
@@ -182,9 +235,11 @@ def test_secure_image_keys():
     print("[PASS] secure_image PKCS#8 and OpenSSH RSA-3072 key loading and validation")
 
 if __name__ == "__main__":
+    test_flash_layout()
     test_frame()
     test_xfer()
     test_upload_close_error()
+    test_download()
     test_dyadctl_source()
     test_secure_image_keys()
     test_elfs()

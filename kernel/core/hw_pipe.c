@@ -33,7 +33,7 @@ bool fence_is_signaled(const struct dyad_fence *f)
 int fence_wait_any(struct dyad_fence *const *list, int count, ktime_t timeout_us, int *idx_out)
 {
     if (!list || count <= 0) return -EINVAL;
-    ktime_t deadline = timeout_us > 0 ? (ktime_get_us() + timeout_us) : 0;
+    ktime_t deadline = ktime_deadline_us(timeout_us);
     for (;;) {
         for (int i = 0; i < count; i++) {
             if (list[i] && fence_is_signaled(list[i])) {
@@ -49,7 +49,7 @@ int fence_wait_any(struct dyad_fence *const *list, int count, ktime_t timeout_us
 int fence_wait_all(struct dyad_fence *const *list, int count, ktime_t timeout_us)
 {
     if (!list || count <= 0) return -EINVAL;
-    ktime_t deadline = timeout_us > 0 ? (ktime_get_us() + timeout_us) : 0;
+    ktime_t deadline = ktime_deadline_us(timeout_us);
     for (;;) {
         bool all = true;
         int first_err = 0;
@@ -95,11 +95,13 @@ int mem_slice_check(size_t parent_len, size_t offset, size_t slice_len)
 int spsc_ring_init(struct dyad_spsc_ring *r, uint8_t *buf, size_t cap, size_t lo_wm, size_t hi_wm)
 {
     if (!r || !buf || cap < 2u) return -EINVAL;
+    if (!hi_wm) hi_wm = cap - 1u;
+    if (hi_wm >= cap || lo_wm > hi_wm) return -EINVAL;
     r->buf = buf;
     r->cap = cap;
     r->head = r->tail = 0u;
     r->lo_wm = lo_wm;
-    r->hi_wm = hi_wm ? hi_wm : cap;
+    r->hi_wm = hi_wm;
     return 0;
 }
 
@@ -330,9 +332,8 @@ static int pipe_nop_stage(void *ctx, uint64_t ts_us)
     return 0;
 }
 
-static int pipe_dev_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void *arg)
+static int pipe_ioctl_locked(uint32_t cmd, void *arg)
 {
-    (void)priv; (void)f;
     if (!arg) return -EINVAL;
     struct dyad_pipe_req *r = arg;
     static struct dyad_pipeline *g_last_pipe = NULL; /* lazy 4 B BSS */
@@ -392,14 +393,15 @@ static int pipe_dev_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void *ar
             if (!g_sr) {
                 g_sr = kzalloc(sizeof(*g_sr), MEM_INTERNAL);
                 if (!g_sr) return -ENOMEM;
-                if (spsc_ring_init(&g_sr->sr, g_sr->buf, sizeof(g_sr->buf), 48u, 16u) < 0) return -EINVAL;
+                if (spsc_ring_init(&g_sr->sr, g_sr->buf, sizeof(g_sr->buf), 16u, 48u) < 0) return -EINVAL;
             }
-            struct dyad_sg_seg segs[2];
             uint32_t req = e->arg1 ? e->arg1 : 4u;
             if (e->arg0 == 0u) {
-                if (spsc_ring_get_write_segs(&g_sr->sr, req, segs) > 0) spsc_ring_commit_write(&g_sr->sr, segs[0].len);
+                size_t space = spsc_ring_space(&g_sr->sr);
+                spsc_ring_commit_write(&g_sr->sr, MIN(req, space));
             } else if (e->arg0 == 1u) {
-                if (spsc_ring_get_read_segs(&g_sr->sr, req, segs) > 0) spsc_ring_commit_read(&g_sr->sr, segs[0].len);
+                size_t avail = spsc_ring_avail(&g_sr->sr);
+                spsc_ring_commit_read(&g_sr->sr, MIN(req, avail));
             }
             e->out0 = (uint32_t)spsc_ring_above_hi(&g_sr->sr);
             e->out1 = (uint32_t)spsc_ring_avail(&g_sr->sr);
@@ -449,10 +451,23 @@ static int pipe_dev_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void *ar
     }
 }
 
+static struct mutex pipe_lock;
+
+static int pipe_dev_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void *arg)
+{
+    (void)priv; (void)f;
+    int rc = mutex_lock_timeout(&pipe_lock, 0);
+    if (rc < 0) return rc;
+    rc = pipe_ioctl_locked(cmd, arg);
+    mutex_unlock(&pipe_lock);
+    return rc;
+}
+
 static const struct dev_ops pipe_dev_ops = { .ioctl = pipe_dev_ioctl };
 
 static int pipe_dev_init(void)
 {
+    mutex_init(&pipe_lock);
     return dev_register("pipe", &pipe_dev_ops, NULL, DEV_F_LOCAL_ONLY);
 }
 driver_initcall(pipe_dev_init);

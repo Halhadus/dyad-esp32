@@ -722,12 +722,6 @@ void sched_tick(void)
 
 void sched_yield(void) { sched_resched(); }
 
-static ktime_t deadline_us(ktime_t delay)
-{
-    ktime_t now = ktime_get_us();
-    return now + MIN(delay, INT64_MAX - now);
-}
-
 void sched_sleep_us(ktime_t us)
 {
     if (us <= 0) { sched_yield(); return; }
@@ -735,7 +729,7 @@ void sched_sleep_us(ktime_t us)
     struct thread *t = cur_thread[cpu_id()];
     if (t && !proc_exiting(t->proc)) {
         t->interruptible = true;
-        t->wake_time_us = deadline_us(us);
+        t->wake_time_us = ktime_deadline_us(us);
         t->state = TH_SLEEPING;
     }
     spin_unlock_irqrestore(&sched_lock, f);
@@ -751,7 +745,7 @@ static void prepare_block(ktime_t timeout_us, bool interruptible)
         if (interruptible && proc_exiting(t->proc)) {
             t->wait_status = -EINTR;
         } else {
-            t->wake_time_us = timeout_us > 0 ? deadline_us(timeout_us) : 0;
+            t->wake_time_us = ktime_deadline_us(timeout_us);
             t->wait_status = 0;
             t->state = TH_BLOCKED;
         }
@@ -1101,8 +1095,9 @@ ktime_t sched_next_wake_us(void)
     ktime_t best = 50000;
     uint32_t f = spin_lock_irqsave(&sched_lock);
     for (int i = 0; i < CONFIG_MAX_THREADS; i++) {
-        if (threads[i].state == TH_SLEEPING && threads[i].wake_time_us > now) {
-            ktime_t d = threads[i].wake_time_us - now;
+        const struct thread *t = &threads[i];
+        if ((t->state == TH_SLEEPING || t->state == TH_BLOCKED) && t->wake_time_us) {
+            ktime_t d = t->wake_time_us > now ? t->wake_time_us - now : 0;
             if (d < best) best = d;
         }
     }

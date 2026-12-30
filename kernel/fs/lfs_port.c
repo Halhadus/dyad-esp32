@@ -302,7 +302,8 @@ static int lfs_open_v(struct vfs_mount *m, struct vfs_file *f, const char *path,
     struct proc *cp = proc_current();
     int caller_rg = cp ? cp->rgroup_id : 0;
     struct lfs_info pre;
-    bool existed = (lfs_stat(&g_lfs, path, &pre) == LFS_ERR_OK && pre.type == LFS_TYPE_REG);
+    bool track_storage = acc != DYAD_O_RDONLY || (flags & DYAD_O_CREAT);
+    bool existed = track_storage && lfs_stat(&g_lfs, path, &pre) == LFS_ERR_OK && pre.type == LFS_TYPE_REG;
     int owner_rg = existed ? lfs_owner_lookup(path, caller_rg) : caller_rg;
 
     struct lfs_handle *h = kzalloc(sizeof(*h), MEM_INTERNAL);
@@ -375,7 +376,7 @@ static off_t lfs_lseek_v(struct vfs_file *f, off_t off, int whence)
     int lw = (whence == DYAD_SEEK_SET) ? LFS_SEEK_SET :
              (whence == DYAD_SEEK_CUR) ? LFS_SEEK_CUR :
              (whence == DYAD_SEEK_END) ? LFS_SEEK_END : -1;
-    if (lw < 0) return -EINVAL;
+    if (lw < 0 || off < INT32_MIN || off > INT32_MAX) return -EINVAL;
     lfs_soff_t r = lfs_file_seek(&g_lfs, f->priv, (lfs_soff_t)off, lw);
     return r < 0 ? lfs_map_err((int)r) : (off_t)r;
 }

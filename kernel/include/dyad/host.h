@@ -9,6 +9,7 @@
 #define HOST_MAGIC0 0xA5u
 #define HOST_MAGIC1 0x5Au
 #define HOST_FRAME_MAX 1280u
+#define HOST_PAYLOAD_MAX (HOST_FRAME_MAX - 8u)
 
 enum host_cmd {
     HC_PING        = 0x01,
@@ -25,7 +26,7 @@ enum host_cmd {
     HC_PM_DELAY    = 0x0c,
     HC_CRASH       = 0x0d,
     HC_FS_OPEN     = 0x10,
-    HC_FS_READ     = 0x11,
+    HC_FS_READ     = 0x11, /* Request: fd i32, count u16 LE. Reply: data or empty at EOF. */
     HC_FS_WRITE    = 0x12,
     HC_FS_CLOSE    = 0x13,
     HC_FS_LIST     = 0x14,

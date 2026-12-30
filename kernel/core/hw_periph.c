@@ -67,7 +67,7 @@ XIP_TEXT int hwp_spi_open(uint8_t bus, uint8_t cs, uint32_t hz, uint8_t mode, ui
             memset(s, 0, sizeof(*s));
             s->used = 1u; s->bus = bus; s->cs = cs; s->hz = hz; s->mode = mode;
             s->width = width; s->excl = excl ? 1u : 0u; s->id = st->next_id++; s->owner = pid;
-            uint32_t div = 80000000u / hz; if (!div) div = 1u;
+            uint32_t div = 1u + (80000000u - 1u) / hz;
             s->actual_hz = 80000000u / div;
             *out = s->id;
             spin_unlock_irqrestore(&g_hwp_lock, fl);

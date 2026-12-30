@@ -71,7 +71,7 @@ int pwm_solve_cfg(uint32_t src_hz, uint32_t target_hz, uint32_t max_div, uint32_
     uint32_t div = 1u;
     uint32_t ticks = src_hz / target_hz;
     if (ticks > max_ticks) {
-        div = (ticks + max_ticks - 1u) / max_ticks;
+        div = 1u + (ticks - 1u) / max_ticks;
         if (div > max_div) return -ERANGE;
         ticks = src_hz / (target_hz * div);
     }
@@ -94,8 +94,9 @@ uint32_t pcnt_ns_to_filter_cycles(uint32_t apb_hz, uint32_t ns)
 uint32_t pcnt_calc_hz(int32_t pulses, uint32_t window_us)
 {
     if (!window_us) return 0u;
-    uint32_t ap = pulses < 0 ? (uint32_t)(-pulses) : (uint32_t)pulses;
-    return (uint32_t)(((uint64_t)ap * 1000000ull) / window_us);
+    uint32_t ap = pulses < 0 ? 0u - (uint32_t)pulses : (uint32_t)pulses;
+    uint64_t hz = (uint64_t)ap * 1000000u / window_us;
+    return (uint32_t)MIN(hz, UINT32_MAX);
 }
 
 int rmt_validate_symbols(const uint32_t *syms, size_t count, uint32_t max_dur_ticks)
@@ -118,7 +119,9 @@ int i2s_solve_clock(uint32_t src_hz, uint32_t sample_rate, uint8_t slot_bits,
                     uint8_t channels, uint16_t mclk_mult, struct dyad_i2s_clk_sol *out)
 {
     if (!src_hz || !sample_rate || !slot_bits || !channels || !out) return -EINVAL;
-    uint32_t target_bck = sample_rate * (uint32_t)slot_bits * (uint32_t)channels;
+    uint32_t frame_bits = (uint32_t)slot_bits * channels;
+    if (sample_rate > UINT32_MAX / MAX(frame_bits, mclk_mult)) return -ERANGE;
+    uint32_t target_bck = sample_rate * frame_bits;
     uint32_t div = 1u, actual_bck = 0u;
     int32_t err = 0;
     int r = clk_solve_div(src_hz, target_bck, 255u, &div, &actual_bck, &err);
@@ -140,7 +143,8 @@ int32_t i2s_drift_ppm(uint64_t expected_samples, uint64_t actual_samples)
 int32_t adc_raw_to_mv(uint16_t raw, uint16_t max_raw, int32_t gain_mv, int32_t offset_mv)
 {
     if (!max_raw) return 0;
-    return (int32_t)(((int64_t)raw * (int64_t)gain_mv) / (int64_t)max_raw) + offset_mv;
+    int64_t mv = (int64_t)raw * gain_mv / max_raw + offset_mv;
+    return (int32_t)MAX(INT32_MIN, MIN(mv, INT32_MAX));
 }
 
 uint64_t adc_reconstruct_ts(uint64_t start_us, uint32_t sample_idx, uint32_t sample_rate_hz)

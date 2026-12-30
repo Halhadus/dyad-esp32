@@ -748,20 +748,21 @@ XIP_TEXT int hwsess_step(uint32_t sess_id, int pid, int32_t sample, uint32_t *ou
     s->ring[s->ring_head % HWOBJ_PRETRIG_MAX] = sample;
     s->ring_head++;
     s->count++;
-    s->accum += (uint32_t)(sample < 0 ? -sample : sample);
+    uint32_t magnitude = sample < 0 ? 0u - (uint32_t)sample : (uint32_t)sample;
+    s->accum += magnitude;
     s->last_ts_us = (uint64_t)ktime_get_us();
     int rc = 0;
 
     if (s->kind == HWSESS_FINITE_CAP || s->kind == HWSESS_BURST) {
         if (s->limit && s->count >= s->limit) { s->state = HWOBJ_ST_OFF; rc = 1; }
     } else if (s->kind == HWSESS_TRIGGERED || s->kind == HWSESS_WAKE_EVENT) {
-        if (!s->triggered && (uint32_t)(sample < 0 ? -sample : sample) >= s->trig_thresh) {
+        if (!s->triggered && magnitude >= s->trig_thresh) {
             s->triggered = 1u;
             push_ev_locked(g_rt, (uint16_t)s->id, s->gen, HWOBJ_EV_TRIGGER, s->kind, (uint32_t)sample);
             rc = 1;
         }
     } else if (s->kind == HWSESS_PREPOST_TRIG) {
-        if (!s->triggered && (uint32_t)(sample < 0 ? -sample : sample) >= s->trig_thresh) {
+        if (!s->triggered && magnitude >= s->trig_thresh) {
             s->triggered = 1u;
             s->post_left = s->limit ? s->limit : 4u;
             push_ev_locked(g_rt, (uint16_t)s->id, s->gen, HWOBJ_EV_TRIGGER, s->kind, (uint32_t)sample);

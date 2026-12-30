@@ -347,15 +347,19 @@ uint32_t sysev_total(void)   { return g_ev_total; }
 int sysev_sub_open(uint32_t src_mask, uint8_t ovf_policy, uint8_t flags)
 {
     if (ovf_policy > SYSEV_OVF_DROP_NEWEST) return -EINVAL;
+    struct sysev_sub *spare = NULL;
     uint32_t f = spin_lock_irqsave(&g_ev_lock);
     if (!g_ev_subs) {
         spin_unlock_irqrestore(&g_ev_lock, f);
-        struct sysev_sub *alloc = kzalloc(sizeof(*alloc) * SYSEV_SUB_MAX, MEM_KERNEL);
-        if (!alloc) return -ENOMEM;
+        spare = kzalloc(sizeof(*spare) * SYSEV_SUB_MAX, MEM_KERNEL);
         f = spin_lock_irqsave(&g_ev_lock);
-        if (!g_ev_subs) g_ev_subs = alloc;
-        else { spin_unlock_irqrestore(&g_ev_lock, f); kfree(alloc); f = spin_lock_irqsave(&g_ev_lock); }
+        if (!g_ev_subs) {
+            if (!spare) { spin_unlock_irqrestore(&g_ev_lock, f); return -ENOMEM; }
+            g_ev_subs = spare;
+            spare = NULL;
+        }
     }
+    int id = -ENOSPC;
     for (uint32_t i = 0; i < SYSEV_SUB_MAX; i++) {
         if (!g_ev_subs[i].used) {
             memset(&g_ev_subs[i], 0, sizeof(g_ev_subs[i]));
@@ -363,12 +367,13 @@ int sysev_sub_open(uint32_t src_mask, uint8_t ovf_policy, uint8_t flags)
             g_ev_subs[i].src_mask = src_mask;
             g_ev_subs[i].ovf_policy = ovf_policy;
             g_ev_subs[i].flags = flags;
-            spin_unlock_irqrestore(&g_ev_lock, f);
-            return (int)i;
+            id = (int)i;
+            break;
         }
     }
     spin_unlock_irqrestore(&g_ev_lock, f);
-    return -ENOSPC;
+    if (spare) kfree(spare);
+    return id;
 }
 
 int sysev_sub_read(int sub_id, struct sysev_record *out, int max_out, uint32_t *gap_out)

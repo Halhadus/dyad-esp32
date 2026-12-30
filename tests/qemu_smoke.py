@@ -134,8 +134,12 @@ def main():
                 assert b"SRAM copy self-test passed (m2m_trig=" in wire.received, wire.received
                 print("[PASS] boot GDMA internal SRAM copy self-test")
             root = Path(__file__).resolve().parents[1]
-            with (root / "build/apps/hello.elf").open("rb") as app:
-                assert dyadctl.upload(wire, app, "/bin/uploaded.elf") > 0
+            app = (root / "build/apps/hello.elf").read_bytes()
+            assert dyadctl.upload(wire, io.BytesIO(app), "/bin/uploaded.elf") == len(app)
+            received = io.BytesIO()
+            assert dyadctl.download(wire, "/bin/uploaded.elf", received) == len(app)
+            assert received.getvalue() == app
+            print("[PASS] host upload and download preserve every ELF byte")
             run_app(wire, b"/bin/uploaded.elf", 2)
             if args.secure:
                 unlisted = (root / "build/apps/hello.elf").read_bytes() + b"unlisted"

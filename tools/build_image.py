@@ -4,13 +4,6 @@ import argparse, subprocess, sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-def crc16_ccitt(data: bytes, crc: int = 0) -> int:
-    for b in data:
-        crc ^= b << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xffff if crc & 0x8000 else (crc << 1) & 0xffff
-    return crc
-
 def build_esp_image(elf: Path, out: Path, flash_size: str = "4MB"):
     cmd = [sys.executable, "-m", "esptool", "--chip", "esp32s3", "elf2image",
            "--flash-mode", "dio", "--flash-freq", "80m", "--flash-size", flash_size,

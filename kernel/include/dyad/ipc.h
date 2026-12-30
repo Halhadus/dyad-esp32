@@ -68,8 +68,8 @@ int  ipc_mbox_destroy(int mb);
 struct ipc_ring {
     uint8_t *buf;
     size_t   cap;
-    volatile uint32_t head;
-    volatile uint32_t tail;
+    size_t   tail;
+    size_t   used;
     spinlock_t lock;
 };
 void   ipc_ring_init(struct ipc_ring *r, uint8_t *backing, size_t cap);

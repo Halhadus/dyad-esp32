@@ -231,6 +231,22 @@ static int reserve_open_fd(struct proc *p)
     return fd;
 }
 
+static bool vfs_mac_allow_pid(int pid, const char *abs_path, uint8_t need)
+{
+#ifndef HOST_TEST
+    extern uint32_t sec_path_tag(const char *p);
+    extern bool sec_mac_check(int pid, uint32_t obj_tag, uint8_t need);
+    extern void sec_audit_log(int pid, uint32_t action, int result);
+    if (!sec_mac_check(pid, sec_path_tag(abs_path), need)) {
+        sec_audit_log(pid, 0x4d414300u | need, -EACCES);
+        return false;
+    }
+#else
+    (void)pid; (void)abs_path; (void)need;
+#endif
+    return true;
+}
+
 int vfs_open(const char *path, int flags, int mode)
 {
     if ((flags & DYAD_O_ACCMODE) == DYAD_O_ACCMODE) return -EINVAL;
@@ -239,22 +255,11 @@ int vfs_open(const char *path, int flags, int mode)
     char abs[96];
     int resolve = vfs_resolve_path(path, abs, sizeof(abs));
     if (resolve < 0) return resolve;
-#ifndef HOST_TEST
-    {
-        extern uint32_t sec_path_tag(const char *p);
-        extern bool sec_mac_check(int pid, uint32_t obj_tag, uint8_t need);
-        extern void sec_audit_log(int pid, uint32_t action, int result);
-        uint8_t need = 0;
-        int acc = flags & DYAD_O_ACCMODE;
-        if (acc == DYAD_O_RDONLY || acc == DYAD_O_RDWR) need |= BIT(0);
-        if (acc == DYAD_O_WRONLY || acc == DYAD_O_RDWR ||
-            (flags & (DYAD_O_CREAT | DYAD_O_TRUNC))) need |= BIT(1);
-        if (need && !sec_mac_check(curp ? curp->pid : 0, sec_path_tag(abs), need)) {
-            sec_audit_log(curp ? curp->pid : 0, 0x4d414300u | need, -EACCES);
-            return -EACCES;
-        }
-    }
-#endif
+    int acc = flags & DYAD_O_ACCMODE;
+    uint8_t need = 0;
+    if (acc != DYAD_O_WRONLY) need |= BIT(0);
+    if (acc != DYAD_O_RDONLY || (flags & (DYAD_O_CREAT | DYAD_O_TRUNC))) need |= BIT(1);
+    if (!vfs_mac_allow_pid(curp->pid, abs, need)) return -EACCES;
     const char *rel = NULL;
     struct vfs_mount *m = find_mount(abs, &rel);
     if (!m || !m->ops->open) {
@@ -363,20 +368,8 @@ int vfs_fstat(int fd, struct dyad_stat *st)
 
 static bool vfs_mac_allow(const char *abs_path, uint8_t need)
 {
-#ifndef HOST_TEST
-    extern uint32_t sec_path_tag(const char *p);
-    extern bool sec_mac_check(int pid, uint32_t obj_tag, uint8_t need);
-    extern void sec_audit_log(int pid, uint32_t action, int result);
     struct proc *cp = proc_current();
-    int pid = cp ? cp->pid : 0;
-    if (!sec_mac_check(pid, sec_path_tag(abs_path), need)) {
-        sec_audit_log(pid, 0x4d414300u | need, -EACCES);
-        return false;
-    }
-#else
-    (void)abs_path; (void)need;
-#endif
-    return true;
+    return vfs_mac_allow_pid(cp ? cp->pid : 0, abs_path, need);
 }
 
 int XIP_TEXT vfs_stat(const char *path, struct dyad_stat *st)
@@ -720,7 +713,7 @@ out:
 int vfs_poll(struct dyad_pollfd *pfds, int n, int timeout_ms)
 {
     if (n < 0 || n > CONFIG_MAX_FDS || (n && !pfds)) return -EINVAL;
-    ktime_t deadline = timeout_ms > 0 ? ktime_get_us() + (ktime_t)timeout_ms * 1000 : 0;
+    ktime_t deadline = ktime_deadline_us((ktime_t)timeout_ms * 1000);
     for (;;) {
         int ready = 0;
         for (int i = 0; i < n; i++) {

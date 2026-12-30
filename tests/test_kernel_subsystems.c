@@ -134,6 +134,19 @@ static void test_log_and_trace(void)
     assert(fl > 0 && strstr(out, "mode=") != NULL);
 
     /* Trace ring buffer */
+    static char batch[CONFIG_LOG_RING_SIZE + 7u];
+    for (size_t i = 0; i < sizeof(batch); i++) batch[i] = (char)i;
+    klog_clear();
+    klog_rtc_tail_clear();
+    klog_write_raw("new", 3);
+    assert(klog_read(&cur, out, sizeof(out)) == 3 && !memcmp(out, "new", 3));
+    klog_write_raw(batch, CONFIG_LOG_RING_SIZE - 1);
+    klog_get_stats(&st1);
+    assert(st1.dropped == 2 && st1.ring_bytes == CONFIG_LOG_RING_SIZE);
+    klog_write_raw(batch, sizeof(batch));
+    klog_get_stats(&st1);
+    assert(st1.dropped == 2 + sizeof(batch));
+    assert(klog_rtc_tail_read(out, 31) == 31 && !memcmp(out, batch + sizeof(batch) - 31, 31));
     trace_init();
     trace_enable(true);
     trace_clear();
@@ -659,6 +672,11 @@ static void test_ipc(void)
     char tmp[16] = {0};
     assert(ipc_ring_read(&rg, tmp, 4) == 4 && strcmp(tmp, "abcd") == 0);
 
+    ipc_ring_init(&rg, backing, 7);
+    assert(ipc_ring_write(&rg, "abcdef", 6) == 6 && ipc_ring_read(&rg, tmp, 4) == 4);
+    assert(ipc_ring_write(&rg, "ghijkl", 6) == 5 && !ipc_ring_space(&rg));
+    assert(ipc_ring_read(&rg, tmp, sizeof(tmp)) == 7 && !memcmp(tmp, "efghijk", 7));
+    assert(ipc_ring_space(&rg) == 7 && !ipc_ring_avail(&rg));
     int mq = ipc_mq_open("cmdq", 4);
     assert(mq >= 0);
     assert(ipc_mq_send(mq, "lo", 2, 1, -1) == 2);
@@ -705,6 +723,14 @@ int main(void)
     heap_add_region(g_int_pool, sizeof(g_int_pool), MEM_INTERNAL | MEM_KERNEL);
     heap_add_region(g_psram_pool, sizeof(g_psram_pool), MEM_PSRAM);
     slab_init();
+    void *slots[33];
+    for (unsigned i = 0; i < 33; i++) {
+        slots[i] = slab_alloc(32, MEM_INTERNAL);
+        assert(slots[i] && slab_alloc_size(slots[i]) == (i < 32 ? 32u : 64u));
+    }
+    assert(slab_free(slots[31]) == 0 && slab_free(slots[31]) == -EALREADY);
+    assert(slab_alloc(32, MEM_INTERNAL) == slots[31]);
+    for (unsigned i = 0; i < 33; i++) assert(slab_free(slots[i]) == 0);
     test_log_and_trace();
     test_mm_adv();
     test_simd_lib();

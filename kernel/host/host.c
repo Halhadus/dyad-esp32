@@ -36,12 +36,21 @@ static void send_resp(uint8_t cmd, bool err, const void *payload, uint16_t len)
     response[7 + len] = (uint8_t)(crc >> 8);
     size_t total = 8u + len, off = 0;
     for (unsigned tries = 0; off < total && tries < 2000u; tries++) {
+        /* UART polling masks local interrupts. Release the lock between bursts. */
         int w = reply_uart
-            ? uart0_write_bytes((const char *)response + off, total - off, true)
+            ? uart0_write_bytes((const char *)response + off, MIN(total - off, 32u), true)
             : usb_cdc_write((const char *)response + off, total - off);
         if (w > 0) off += (size_t)w;
         else udelay(50);
     }
+}
+
+static bool decode_path(char path[96], const uint8_t *data, size_t len)
+{
+    if (!len || len >= 96 || strnlen((const char *)data, len) != len) return false;
+    memcpy(path, data, len);
+    path[len] = '\0';
+    return true;
 }
 
 static void handle_cmd(uint8_t cmd, const uint8_t *p, uint16_t len)
@@ -80,7 +89,7 @@ static void handle_cmd(uint8_t cmd, const uint8_t *p, uint16_t len)
         break;
     }
     case HC_LOG_READ: {
-        size_t n = klog_read(&log_cursor[reply_uart], (char *)response + 6, 256);
+        size_t n = klog_read(&log_cursor[reply_uart], (char *)response + 6, HOST_PAYLOAD_MAX);
         send_resp(cmd, false, response + 6, (uint16_t)n);
         break;
     }
@@ -140,10 +149,7 @@ static void handle_cmd(uint8_t cmd, const uint8_t *p, uint16_t len)
     case HC_EXEC:
     case HC_EXEC_PROTECTED: {
         char path[96];
-        if (!len || len >= sizeof(path) || strnlen((const char *)p, len) != len) { send_resp(cmd, true, NULL, 0); break; }
-        size_t cp = len;
-        memcpy(path, p, cp);
-        path[cp] = '\0';
+        if (!decode_path(path, p, len)) { send_resp(cmd, true, NULL, 0); break; }
         struct dyad_spawn_attr attr = {0};
         if (cmd == HC_EXEC_PROTECTED) attr.flags = DYAD_SPAWN_PROTECTED;
         int pid = exec_spawn(path, NULL, NULL, &attr);
@@ -167,12 +173,26 @@ static void handle_cmd(uint8_t cmd, const uint8_t *p, uint16_t len)
             break;
         }
         char path[96];
-        if (len - 4u >= sizeof(path) || strnlen((const char *)p + 4, len - 4u) != len - 4u) { send_resp(cmd, true, NULL, 0); break; }
-        size_t cp = len - 4u;
-        memcpy(path, p + 4, cp);
-        path[cp] = '\0';
+        if (!decode_path(path, p + 4, len - 4u)) { send_resp(cmd, true, NULL, 0); break; }
         int fd = vfs_open(path, flags, 0644);
         send_resp(cmd, fd < 0, &fd, sizeof(fd));
+        break;
+    }
+    case HC_FS_READ: {
+        if (len != 6) { send_resp(cmd, true, NULL, 0); break; }
+        int32_t fd; memcpy(&fd, p, sizeof(fd));
+        uint16_t n = p[4] | ((uint16_t)p[5] << 8);
+        int32_t r = -EINVAL;
+        if (n && n <= HOST_PAYLOAD_MAX) {
+            struct dyad_stat st;
+            r = vfs_fstat(fd, &st);
+            if (r == 0) {
+                if ((st.st_mode & DYAD_S_IFMT) == DYAD_S_IFREG) r = vfs_read(fd, response + 6, n);
+                else r = -EOPNOTSUPP;
+            }
+        }
+        if (r < 0) send_resp(cmd, true, &r, sizeof(r));
+        else send_resp(cmd, false, response + 6, (uint16_t)r);
         break;
     }
     case HC_FS_WRITE: {
@@ -191,10 +211,7 @@ static void handle_cmd(uint8_t cmd, const uint8_t *p, uint16_t len)
     }
     case HC_FS_UNLINK: {
         char path[96];
-        if (!len || len >= sizeof(path) || strnlen((const char *)p, len) != len) { send_resp(cmd, true, NULL, 0); break; }
-        size_t cp = len;
-        memcpy(path, p, cp);
-        path[cp] = '\0';
+        if (!decode_path(path, p, len)) { send_resp(cmd, true, NULL, 0); break; }
         int32_t r = vfs_unlink(path);
         send_resp(cmd, r < 0, &r, sizeof(r));
         break;

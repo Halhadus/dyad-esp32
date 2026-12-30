@@ -9,7 +9,7 @@ static const uint8_t slab_counts[] = { 32, 32, 32, 8 };
 
 struct slab_cache {
     uint8_t *pool;
-    uint64_t bitmap;
+    uint32_t bitmap;
     size_t obj_size;
     uint32_t spills;
     uint8_t count;
@@ -32,7 +32,7 @@ void slab_init(void)
         caches[i].obj_size = slab_sizes[i];
         caches[i].count = slab_counts[i];
         caches[i].spills = 0;
-        caches[i].bitmap = caches[i].count == 64 ? 0ull : (~0ull << caches[i].count);
+        caches[i].bitmap = ~(UINT32_MAX >> (32u - caches[i].count));
         caches[i].pool = slab_pools[i];
         spin_init(&caches[i].lock);
     }
@@ -48,10 +48,10 @@ void *slab_alloc(size_t size, uint32_t flags)
             spin_unlock_irqrestore(&caches[i].lock, f);
             return NULL;
         }
-        uint64_t avail = ~caches[i].bitmap;
+        uint32_t avail = ~caches[i].bitmap;
         if (avail) {
-            int b = __builtin_ctzll(avail);
-            caches[i].bitmap |= (1ull << b);
+            int b = __builtin_ctz(avail);
+            caches[i].bitmap |= (1u << b);
             void *p = caches[i].pool + (size_t)b * caches[i].obj_size;
             spin_unlock_irqrestore(&caches[i].lock, f);
             if (flags & MEM_ZERO) memset(p, 0, caches[i].obj_size);
@@ -74,8 +74,8 @@ int slab_free(void *ptr)
             if ((a - base) % caches[i].obj_size) return -EINVAL;
             int idx = (int)((a - base) / caches[i].obj_size);
             uint32_t f = spin_lock_irqsave(&caches[i].lock);
-            if (!(caches[i].bitmap & (1ull << idx))) { spin_unlock_irqrestore(&caches[i].lock, f); return -EALREADY; }
-            caches[i].bitmap &= ~(1ull << idx);
+            if (!(caches[i].bitmap & (1u << idx))) { spin_unlock_irqrestore(&caches[i].lock, f); return -EALREADY; }
+            caches[i].bitmap &= ~(1u << idx);
             spin_unlock_irqrestore(&caches[i].lock, f);
             return 0;
         }
@@ -91,7 +91,7 @@ size_t slab_alloc_size(const void *ptr)
         uintptr_t base = (uintptr_t)c->pool;
         if (!base || a < base || a - base >= (size_t)c->count * c->obj_size || (a - base) % c->obj_size) continue;
         uint32_t f = spin_lock_irqsave(&c->lock);
-        size_t size = (c->bitmap & (1ull << ((a - base) / c->obj_size))) ? c->obj_size : 0;
+        size_t size = (c->bitmap & (1u << ((a - base) / c->obj_size))) ? c->obj_size : 0;
         spin_unlock_irqrestore(&c->lock, f);
         return size;
     }
@@ -104,9 +104,9 @@ size_t slab_stats(struct dyad_slab_class_stat *out, size_t max_classes)
     if (out) {
         for (size_t i = 0; i < n; i++) {
             uint32_t f = spin_lock_irqsave(&caches[i].lock);
-            uint64_t mask = caches[i].count == 64 ? ~0ull : ((1ull << caches[i].count) - 1ull);
+            uint32_t mask = UINT32_MAX >> (32u - caches[i].count);
             out[i].obj_size = (uint32_t)caches[i].obj_size;
-            out[i].used = (uint16_t)__builtin_popcountll(caches[i].bitmap & mask);
+            out[i].used = (uint16_t)__builtin_popcount(caches[i].bitmap & mask);
             out[i].total = caches[i].count;
             out[i].spills = caches[i].spills;
             spin_unlock_irqrestore(&caches[i].lock, f);

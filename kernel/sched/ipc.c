@@ -17,31 +17,34 @@ void ipc_ring_init(struct ipc_ring *r, uint8_t *backing, size_t cap)
 {
     r->buf = backing;
     r->cap = cap;
-    r->head = 0;
-    r->tail = 0;
+    r->used = r->tail = 0;
     spin_init(&r->lock);
 }
 
 size_t ipc_ring_avail(const struct ipc_ring *r)
 {
-    return (size_t)(r->head - r->tail);
+    return __atomic_load_n(&r->used, __ATOMIC_RELAXED);
 }
 
 size_t ipc_ring_space(const struct ipc_ring *r)
 {
-    return r->cap - (size_t)(r->head - r->tail);
+    return r->cap - ipc_ring_avail(r);
 }
 
 size_t ipc_ring_write(struct ipc_ring *r, const void *src, size_t n)
 {
     if (!r || !r->buf || !src || !n) return 0;
     uint32_t f = spin_lock_irqsave(&r->lock);
-    size_t sp = r->cap - (size_t)(r->head - r->tail);
-    size_t wr = MIN(n, sp);
-    const uint8_t *s = src;
-    for (size_t i = 0; i < wr; i++)
-        r->buf[(r->head + i) % r->cap] = s[i];
-    r->head += (uint32_t)wr;
+    size_t used = ipc_ring_avail(r);
+    size_t wr = MIN(n, r->cap - used);
+    if (wr) {
+        size_t end = r->cap - r->tail;
+        size_t pos = used < end ? r->tail + used : used - end;
+        size_t first = MIN(wr, r->cap - pos);
+        memcpy(r->buf + pos, src, first);
+        if (wr > first) memcpy(r->buf, (const uint8_t *)src + first, wr - first);
+        __atomic_store_n(&r->used, used + wr, __ATOMIC_RELAXED);
+    }
     spin_unlock_irqrestore(&r->lock, f);
     return wr;
 }
@@ -50,12 +53,16 @@ size_t ipc_ring_read(struct ipc_ring *r, void *dst, size_t n)
 {
     if (!r || !r->buf || !dst || !n) return 0;
     uint32_t f = spin_lock_irqsave(&r->lock);
-    size_t av = (size_t)(r->head - r->tail);
-    size_t rd = MIN(n, av);
-    uint8_t *d = dst;
-    for (size_t i = 0; i < rd; i++)
-        d[i] = r->buf[(r->tail + i) % r->cap];
-    r->tail += (uint32_t)rd;
+    size_t used = ipc_ring_avail(r);
+    size_t rd = MIN(n, used);
+    if (rd) {
+        size_t end = r->cap - r->tail;
+        size_t first = MIN(rd, end);
+        memcpy(dst, r->buf + r->tail, first);
+        if (rd > first) memcpy((uint8_t *)dst + first, r->buf, rd - first);
+        r->tail = rd < end ? r->tail + rd : rd - end;
+        __atomic_store_n(&r->used, used - rd, __ATOMIC_RELAXED);
+    }
     spin_unlock_irqrestore(&r->lock, f);
     return rd;
 }
@@ -176,18 +183,11 @@ int ipc_mq_open(const char *name, size_t max_msgs)
     return slot;
 }
 
-static ktime_t mq_deadline(ktime_t timeout_us)
-{
-    if (timeout_us <= 0) return 0;
-    ktime_t now = ktime_get_us();
-    return now + MIN(timeout_us, INT64_MAX - now);
-}
-
 int ipc_mq_send(int mqd, const void *msg, size_t len, uint8_t prio, ktime_t timeout_us)
 {
     if (mqd < 0 || mqd >= IPC_MAX_MQ || !msg || len > IPC_MQ_MAX_MSG) return -EINVAL;
     struct mq_slot *q = &mqs[mqd];
-    ktime_t deadline = mq_deadline(timeout_us);
+    ktime_t deadline = ktime_deadline_us(timeout_us);
     for (;;) {
         uint32_t f = spin_lock_irqsave(&q->lock);
         if (!q->used) { spin_unlock_irqrestore(&q->lock, f); return -ENOENT; }
@@ -234,7 +234,7 @@ int ipc_mq_recv(int mqd, void *buf, size_t cap, uint8_t *prio_out, ktime_t timeo
 {
     if (mqd < 0 || mqd >= IPC_MAX_MQ || !buf) return -EINVAL;
     struct mq_slot *q = &mqs[mqd];
-    ktime_t deadline = mq_deadline(timeout_us);
+    ktime_t deadline = ktime_deadline_us(timeout_us);
     for (;;) {
         uint32_t f = spin_lock_irqsave(&q->lock);
         if (!q->used) { spin_unlock_irqrestore(&q->lock, f); return -ENOENT; }

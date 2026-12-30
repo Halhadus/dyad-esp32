@@ -21,6 +21,9 @@
 /tests/test_console_uio
 /tests/test_comm_mmio
 /tests/test_timer_dma_mmio
+/tests/test_spi_mmio
+/tests/test_fat32_read
+/tests/test_sync
 /tests/test_coproc_lazy
 /tests/test_coproc_eager
 /tests/test_kernel_subsystems

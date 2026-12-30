@@ -12,7 +12,6 @@
 static struct dyad_gpio_event ev_q[GPIO_EV_MAX];
 static uint32_t ev_head = 0, ev_tail = 0;
 static spinlock_t gpio_ev_lock = SPINLOCK_INIT;
-static uint32_t gpio_irq_armed_lo = 0, gpio_irq_armed_hi = 0;
 
 static const char *pin_role(int pin)
 {
@@ -47,9 +46,11 @@ static void gpio_isr(void *arg)
     REG_WRITE(GPIO_STATUS1_W1TC_REG, s1);
     uint64_t ts = (uint64_t)ktime_get_us();
     uint32_t f = spin_lock_irqsave(&gpio_ev_lock);
-    for (int p = 0; p < 49; p++) {
-        bool hit = (p < 32) ? ((s0 & BIT((uint32_t)p)) != 0) : ((s1 & BIT((uint32_t)(p - 32))) != 0);
-        if (!hit) continue;
+    s1 &= BIT(17) - 1u;
+    while (s0 || s1) {
+        int p = s0 ? __builtin_ctz(s0) : 32 + __builtin_ctz(s1);
+        if (s0) s0 &= s0 - 1u;
+        else s1 &= s1 - 1u;
         struct dyad_gpio_event *e = &ev_q[ev_head % GPIO_EV_MAX];
         e->ts_us = ts;
         e->pin = (uint8_t)p;
@@ -93,13 +94,6 @@ static int gpio_info_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void *a
         p &= ~((7u << 7) | (0x1fu << 13));
         p |= ((uint32_t)c->trigger << 7) | (c->trigger ? BIT(13) : 0u);
         REG_WRITE(GPIO_PIN_REG(c->pin), p);
-        if (c->pin < 32) {
-            if (c->trigger) gpio_irq_armed_lo |= BIT((uint32_t)c->pin);
-            else gpio_irq_armed_lo &= ~BIT((uint32_t)c->pin);
-        } else {
-            if (c->trigger) gpio_irq_armed_hi |= BIT((uint32_t)(c->pin - 32));
-            else gpio_irq_armed_hi &= ~BIT((uint32_t)(c->pin - 32));
-        }
         return 0;
     }
     if (cmd == DYAD_GPIO_RTC_HOLD) {
@@ -117,7 +111,10 @@ static int gpio_info_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void *a
 static int gpio_info_poll(void *priv, struct vfs_file *f, int events)
 {
     (void)priv; (void)f;
-    return ((events & DYAD_POLLIN) && ev_head != ev_tail) ? DYAD_POLLIN : 0;
+    uint32_t fl = spin_lock_irqsave(&gpio_ev_lock);
+    int ready = ev_head != ev_tail ? events & DYAD_POLLIN : 0;
+    spin_unlock_irqrestore(&gpio_ev_lock, fl);
+    return ready;
 }
 
 static ssize_t gpio_info_read(void *priv, struct vfs_file *f, void *buf, size_t n)
@@ -133,18 +130,20 @@ static ssize_t gpio_info_read(void *priv, struct vfs_file *f, void *buf, size_t 
         return (ssize_t)sizeof(struct dyad_gpio_event);
     }
     if (!f || f->pos < 0) return -EINVAL;
-    char tmp[1024];
-    int pos = 0;
-    for (int i = 0; i <= 48 && pos < (int)sizeof(tmp) - 32; i++) {
+    char line[32];
+    off_t skip = f->pos;
+    size_t cp = 0;
+    for (int i = 0; i <= 48 && cp < n; i++) {
         const char *role = pin_role(i);
         if (strcmp(role, "unbonded") == 0) continue;
-        int rem = (int)sizeof(tmp) - pos;
-        int k = snprintf(tmp + pos, (size_t)rem, "%d:%s\n", i, role);
-        if (k > 0) pos += (k < rem) ? k : (rem - 1);
+        size_t len = (size_t)snprintf(line, sizeof(line), "%d:%s\n", i, role);
+        if (len >= sizeof(line)) return -EOVERFLOW;
+        if (skip >= (off_t)len) { skip -= (off_t)len; continue; }
+        size_t take = MIN(n - cp, len - (size_t)skip);
+        memcpy((char *)buf + cp, line + skip, take);
+        cp += take;
+        skip = 0;
     }
-    if (f->pos >= pos) return 0;
-    size_t cp = MIN(n, (size_t)(pos - f->pos));
-    memcpy(buf, tmp + f->pos, cp);
     f->pos += (off_t)cp;
     return (ssize_t)cp;
 }

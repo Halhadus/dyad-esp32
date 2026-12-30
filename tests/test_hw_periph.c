@@ -22,6 +22,9 @@ int main(void)
     uint32_t sid = 0, sid2 = 0, out0 = 0, out1 = 0;
 
     /* §11 SPI */
+    assert(hwp_spi_open(2, 0, 30000000, 0, 1, false, 10, &sid) == 0);
+    assert(hwp_spi_xfer_seq(sid, 0, 0, 0, 8, 5000, &out0) == 0 && out0 == 26666666u);
+    assert(hwp_spi_close(sid, 10) == 0);
     assert(hwp_spi_open(1, 0, 10000000, 0, 1, true, 10, &sid) == -EINVAL);
     assert(hwp_spi_open(2, 0, 10000000, 0, 4, true, 10, &sid) == 0);
     assert(hwp_spi_open(2, 1, 10000000, 0, 1, false, 11, &sid2) == -EBUSY);

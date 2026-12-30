@@ -60,7 +60,8 @@ static struct uio_entry uio_table[] = {
     { "uio/bt_bb",     0x60011000u,       0x2000, 5,  0,               UIO_F_RADIO,     NULL },
 };
 
-static struct uio_rt *g_uio_rt = NULL; /* lazy allocation (4 B BSS) */
+/* IRQ actions retain their runtime across claims. Allocate only for devices using IRQs. */
+static struct uio_rt *g_uio_rt[ARRAY_SIZE(uio_table)];
 static spinlock_t uio_lock = SPINLOCK_INIT;
 
 static const struct dev_ops uio_ops;
@@ -72,31 +73,38 @@ static int uio_index_of(const struct uio_entry *e)
     return (int)(e - uio_table);
 }
 
-static struct uio_rt *uio_ensure_rt(void)
+static int uio_ensure_rt(int idx, struct vfs_file *owner, struct uio_rt **out)
 {
-    struct uio_rt *ret = __atomic_load_n(&g_uio_rt, __ATOMIC_ACQUIRE);
-    if (ret) return ret;
-    struct uio_rt *arr = kzalloc(sizeof(*arr) * ARRAY_SIZE(uio_table), MEM_INTERNAL);
-    if (!arr) return NULL;
-    for (size_t i = 0; i < ARRAY_SIZE(uio_table); i++)
-        wq_init(&arr[i].wq);
     uint32_t irq = spin_lock_irqsave(&uio_lock);
-    if (!g_uio_rt) __atomic_store_n(&g_uio_rt, arr, __ATOMIC_RELEASE);
-    ret = g_uio_rt;
+    if (uio_table[idx].owner != owner) { spin_unlock_irqrestore(&uio_lock, irq); return -EPERM; }
+    struct uio_rt *rt = g_uio_rt[idx];
     spin_unlock_irqrestore(&uio_lock, irq);
-    if (ret != arr) kfree(arr);
-    return ret;
+    if (!rt) {
+        struct uio_rt *fresh = kzalloc(sizeof(*fresh), MEM_INTERNAL);
+        if (!fresh) return -ENOMEM;
+        wq_init(&fresh->wq);
+        irq = spin_lock_irqsave(&uio_lock);
+        if (uio_table[idx].owner == owner) {
+            if (!g_uio_rt[idx]) __atomic_store_n(&g_uio_rt[idx], fresh, __ATOMIC_RELEASE);
+            rt = g_uio_rt[idx];
+        }
+        spin_unlock_irqrestore(&uio_lock, irq);
+        if (rt != fresh) kfree(fresh);
+        if (!rt) return -EPERM;
+    }
+    *out = rt;
+    return 0;
 }
 
 /* Kept in .iram1.text so interrupt handling stays flash-cache-independent. */
 static void __attribute__((section(".iram1.text"))) uio_isr(void *arg)
 {
     const struct uio_entry *e = (const struct uio_entry *)arg;
-    struct uio_rt *arr = __atomic_load_n(&g_uio_rt, __ATOMIC_ACQUIRE);
-    if (!e || !arr) return;
+    if (!e) return;
     int idx = (int)(e - uio_table);
     if (idx < 0 || (size_t)idx >= ARRAY_SIZE(uio_table)) return;
-    struct uio_rt *rt = &arr[idx];
+    struct uio_rt *rt = __atomic_load_n(&g_uio_rt[idx], __ATOMIC_ACQUIRE);
+    if (!rt) return;
     if (!__atomic_exchange_n(&rt->irq_enabled, 0u, __ATOMIC_ACQ_REL)) return;
     /* Deassert the timer before disconnecting it from the shared CPU line. */
     if (e->base == DR_SYSTIMER_BASE) {
@@ -151,8 +159,8 @@ static void uio_register_irq(struct uio_rt *rt, const struct uio_entry *e, int i
 static XIP_TEXT void uio_release_hw(struct uio_entry *e)
 {
     int idx = uio_index_of(e);
-    if (idx >= 0 && g_uio_rt) {
-        struct uio_rt *rt = &g_uio_rt[idx];
+    if (idx >= 0 && g_uio_rt[idx]) {
+        struct uio_rt *rt = g_uio_rt[idx];
         if (rt->udrv.registered) (void)udrv_unregister(&rt->udrv);
         if (uio_has_irq(e) && rt->irq_attached)
             irq_set_source_mask(0, e->irq_src, false);
@@ -171,27 +179,25 @@ static XIP_TEXT int uio_wait_file(struct vfs_file *f, uint32_t timeout_ms)
     int idx = uio_index_of(e);
     if (idx < 0) return -ENODEV;
     if (!uio_has_irq(e)) return -EOPNOTSUPP;
-    struct uio_rt *arr = uio_ensure_rt();
-    if (!arr) return -ENOMEM;
-    struct uio_rt *rt = &arr[idx];
-
+    struct uio_rt *rt;
+    int wr = uio_ensure_rt(idx, f, &rt);
+    if (wr < 0) return wr;
     uint32_t irq = spin_lock_irqsave(&uio_lock);
     if (e->owner != f) { spin_unlock_irqrestore(&uio_lock, irq); return -EPERM; }
     uio_register_irq(rt, e, idx);
-    uint32_t cur = rt->irq_count;
-    if (cur != rt->irq_seen) {
-        uint32_t delta = cur - rt->irq_seen;
-        rt->irq_seen = cur;
-        spin_unlock_irqrestore(&uio_lock, irq);
-        return (int)delta;
+    /* Serialize the count check with ISR wakeup and the owner release path. */
+    spin_lock(&rt->wq.lock);
+    uint32_t cur = __atomic_load_n(&rt->irq_count, __ATOMIC_ACQUIRE);
+    if (cur == rt->irq_seen) {
+        ktime_t to_us = timeout_ms ? (ktime_t)timeout_ms * 1000 : 5000000;
+        spin_unlock(&uio_lock);
+        wr = wq_wait_interruptible_locked(&rt->wq, to_us, irq);
+        irq = spin_lock_irqsave(&uio_lock);
+        if (e->owner != f) { spin_unlock_irqrestore(&uio_lock, irq); return -ENODEV; }
+        cur = __atomic_load_n(&rt->irq_count, __ATOMIC_ACQUIRE);
+    } else {
+        spin_unlock(&rt->wq.lock);
     }
-    spin_unlock_irqrestore(&uio_lock, irq);
-
-    ktime_t to_us = (timeout_ms == 0u) ? 5000000LL : ((ktime_t)timeout_ms * 1000LL);
-    int wr = wq_wait_interruptible(&rt->wq, to_us);
-    irq = spin_lock_irqsave(&uio_lock);
-    if (e->owner != f) { spin_unlock_irqrestore(&uio_lock, irq); return -ENODEV; }
-    cur = rt->irq_count;
     if (cur != rt->irq_seen) {
         uint32_t delta = cur - rt->irq_seen;
         rt->irq_seen = cur;
@@ -237,8 +243,8 @@ static XIP_TEXT int uio_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
             if (e->flags & UIO_F_UART0) uart0_uio_claim(true);
             if (e->flags & UIO_F_USB_SJTAG) usb_cdc_uio_claim(true);
             int idx = uio_index_of(e);
-            if (g_uio_rt && idx >= 0)
-                g_uio_rt[idx].irq_seen = g_uio_rt[idx].irq_count;
+            if (idx >= 0 && g_uio_rt[idx])
+                g_uio_rt[idx]->irq_seen = __atomic_load_n(&g_uio_rt[idx]->irq_count, __ATOMIC_ACQUIRE);
             e->owner = f;
         }
         spin_unlock_irqrestore(&uio_lock, irq);
@@ -263,11 +269,11 @@ static XIP_TEXT int uio_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
         if (!arg) return -EINVAL;
         if (!uio_has_irq(e)) return -EOPNOTSUPP;
         uint32_t en = *(const uint32_t *)arg;
-        struct uio_rt *arr = uio_ensure_rt();
-        if (!arr) return -ENOMEM;
         int idx = uio_index_of(e);
         if (idx < 0) return -ENODEV;
-        struct uio_rt *rt = &arr[idx];
+        struct uio_rt *rt;
+        int rc = uio_ensure_rt(idx, f, &rt);
+        if (rc < 0) return rc;
         uint32_t irq = spin_lock_irqsave(&uio_lock);
         if (e->owner != f) { spin_unlock_irqrestore(&uio_lock, irq); return -EPERM; }
         if ((en & 1u) && !rt->irq_attached) {
