@@ -40,15 +40,11 @@ static volatile uint32_t g_in_reclaim_lock = 0;
 void heap_set_reclaim_hook(int (*fn)(size_t need)) { g_reclaim_hook = fn; }
 void heap_set_pin_defer_hook(bool (*fn)(void *ptr)) { g_pin_defer_hook = fn; }
 
-static unsigned class_of(size_t size)
+static unsigned class_of(uint32_t size)
 {
-    unsigned cls = 0;
-    size_t bound = 32u;
-    while (cls + 1u < HEAP_CLASSES && size >= (bound << 1)) {
-        bound <<= 1;
-        cls++;
-    }
-    return cls;
+    /* Class 0 also includes sizes below 32 bytes. */
+    unsigned cls = 31u - (unsigned)__builtin_clz(size | 32u) - 5u;
+    return MIN(cls, HEAP_CLASSES - 1u);
 }
 
 static void fl_insert(struct heap_region *r, struct blk_hdr *b)
@@ -159,12 +155,13 @@ void *kmalloc(size_t size, uint32_t flags)
     }
 
     uint32_t f = spin_lock_irqsave(&heap_lock);
-    for (int pass = 0; pass < 2; pass++) {
+    bool prefer_internal = !(flags & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM));
+    for (int pass = 0; pass < (prefer_internal ? 2 : 1); pass++) {
         for (int i = 0; i < nregions; i++) {
             struct heap_region *r = &regions[i];
             if (!r->active || !caps_match(r->caps, flags)) continue;
-            if (pass == 0 && !(flags & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM)) && !(r->caps & MEM_INTERNAL))
-                continue;
+            bool internal = (r->caps & MEM_INTERNAL) != 0;
+            if (prefer_internal && internal != (pass == 0)) continue;
             struct blk_hdr *b = find_fit(r, size);
             if (!b) continue;
             fl_remove(r, b);
@@ -209,12 +206,13 @@ void *kmemalign(size_t align, size_t size, uint32_t flags)
     if (align <= 16) return kmalloc(size, flags);
     size = ALIGN_UP(size, 16);
     uint32_t f = spin_lock_irqsave(&heap_lock);
-    for (int pass = 0; pass < 2; pass++) {
+    bool prefer_internal = !(flags & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM));
+    for (int pass = 0; pass < (prefer_internal ? 2 : 1); pass++) {
         for (int i = 0; i < nregions; i++) {
             struct heap_region *r = &regions[i];
             if (!r->active || !caps_match(r->caps, flags)) continue;
-            if (pass == 0 && !(flags & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM)) && !(r->caps & MEM_INTERNAL))
-                continue;
+            bool internal = (r->caps & MEM_INTERNAL) != 0;
+            if (prefer_internal && internal != (pass == 0)) continue;
             for (struct blk_hdr *b = r->head; b; b = b->next) {
                 if (b->used) continue;
                 uintptr_t start = (uintptr_t)(b + 1);

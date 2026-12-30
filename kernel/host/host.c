@@ -255,12 +255,12 @@ static void poll_channel(bool uart)
     uint8_t *buf = buffers[uart];
     size_t pos = positions[uart];
     int idx = uart ? 1 : 0;
-    ktime_t now = ktime_get_us();
-    if (pos && now - byte_last_us[idx] > 1000000LL) pos = 0;
+    if (pos && ktime_get_us() - byte_last_us[idx] > 1000000LL) pos = 0;
+    bool received = false;
     for (size_t budget = 0; budget < HOST_FRAME_MAX; budget++) {
         int c = uart ? uart0_read_byte() : usb_cdc_read_byte();
         if (c < 0) break;
-        now = ktime_get_us();
+        received = true;
         if (!pos && c != HOST_MAGIC0) {
             bin_active[idx] = false;
             shell_input_byte(uart, c);
@@ -268,14 +268,13 @@ static void poll_channel(bool uart)
         }
         if (pos == 1 && c != HOST_MAGIC1) {
             bin_active[idx] = false;
-            if (c == HOST_MAGIC0) { shell_input_byte(uart, HOST_MAGIC0); pos = 1; byte_last_us[idx] = now; continue; }
+            if (c == HOST_MAGIC0) { shell_input_byte(uart, HOST_MAGIC0); pos = 1; continue; }
             pos = 0;
             shell_input_byte(uart, HOST_MAGIC0);
             shell_input_byte(uart, c);
             continue;
         }
         buf[pos++] = (uint8_t)c;
-        byte_last_us[idx] = now;
         if (pos < 6) continue;
         uint16_t len = buf[4] | ((uint16_t)buf[5] << 8);
         if (len > sizeof(buffers[0]) - 8) { pos = 0; continue; }
@@ -283,12 +282,13 @@ static void poll_channel(bool uart)
         uint16_t crc = buf[6 + len] | ((uint16_t)buf[7 + len] << 8);
         if (buf[3] == 0 && crc16_ccitt(0, buf, 6 + len) == crc) {
             bin_active[idx] = true;
-            bin_last_us[idx] = now;
+            bin_last_us[idx] = ktime_get_us();
             reply_uart = uart;
             handle_cmd(buf[2], buf + 6, len);
         }
         pos = 0;
     }
+    if (pos && received) byte_last_us[idx] = ktime_get_us();
     positions[uart] = pos;
 }
 

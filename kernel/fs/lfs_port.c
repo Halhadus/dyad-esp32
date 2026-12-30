@@ -83,7 +83,8 @@ static int bd_sync(const struct lfs_config *c) { (void)c; return LFS_ERR_OK; }
 
 static uint8_t lfs_rbuf[256] __aligned(4);
 static uint8_t lfs_pbuf[256] __aligned(4);
-static uint8_t lfs_lbuf[256];
+/* One lookahead bit per block, rounded to an 8-byte boundary. */
+static uint8_t lfs_lbuf[ALIGN_UP((CONFIG_FS_SIZE / FLASH_SECTOR_SIZE + 7u) / 8u, 8u)];
 
 static const struct lfs_config lfs_cfg = {
     .read  = bd_read,
@@ -98,7 +99,7 @@ static const struct lfs_config lfs_cfg = {
     .block_count = CONFIG_FS_SIZE / FLASH_SECTOR_SIZE,
     .block_cycles = 500,
     .cache_size = 256,
-    .lookahead_size = 256,
+    .lookahead_size = sizeof(lfs_lbuf),
     .read_buffer = lfs_rbuf,
     .prog_buffer = lfs_pbuf,
     .lookahead_buffer = lfs_lbuf,

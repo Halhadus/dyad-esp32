@@ -118,38 +118,33 @@ static int blk_unregister_locked(int id)
     if (id < 0 || id >= BLK_MAX_DEVS) return -EINVAL;
     uint32_t f = spin_lock_irqsave(&blk_lock);
     if (!blk_devs[id].used) { spin_unlock_irqrestore(&blk_lock, f); return -ENOENT; }
-    /* Phase 1: mark dying to reject new submissions, snapshot ops & dirty slots, drop lock */
+    /* Mark dying before flushing. The I/O mutex keeps cache data stable. */
     blk_devs[id].dying = true;
     const struct blk_ops *ops = blk_devs[id].ops;
     void *priv = blk_devs[id].priv;
     uint32_t my_gen = blk_devs[id].gen;
     uint32_t lost = 0u;
     uint32_t bs = blk_devs[id].block_size;
-    struct { uint32_t lba, crc; uint8_t data[BLK_BUF_MAX]; } dirty_copy[BLK_BUF_SLOTS];
-    uint32_t n_dirty = 0u;
+    uint32_t dirty = 0u;
     for (uint32_t i = 0; i < BLK_BUF_SLOTS; i++) {
         if (bcache[i].valid && bcache[i].dev_id == id && bcache[i].dev_gen == my_gen) {
-            if (bcache[i].dirty && n_dirty < BLK_BUF_SLOTS) {
-                dirty_copy[n_dirty].lba = bcache[i].lba;
-                dirty_copy[n_dirty].crc = bcache[i].crc;
-                memcpy(dirty_copy[n_dirty].data, bcache[i].data, bs);
-                n_dirty++;
-            }
+            if (bcache[i].dirty) dirty |= BIT(i);
             bcache[i].valid = false;
             bcache[i].dirty = false;
         }
     }
     spin_unlock_irqrestore(&blk_lock, f);
 
-    /* Phase 2: perform potentially blocking backend flush OUTSIDE blk_lock */
-    if (n_dirty > 0u && ops && ops->write_blocks) {
-        for (uint32_t i = 0; i < n_dirty; i++) {
-            if (blk_crc32(dirty_copy[i].data, bs) != dirty_copy[i].crc ||
-                ops->write_blocks(priv, dirty_copy[i].lba, 1u, dirty_copy[i].data) < 0)
-                lost++;
+    uint8_t snap[BLK_BUF_MAX];
+    for (uint32_t i = 0; i < BLK_BUF_SLOTS; i++) {
+        if (!(dirty & BIT(i))) continue;
+        const struct blk_buf *b = &bcache[i];
+        if (!ops || !ops->write_blocks || blk_crc32(b->data, bs) != b->crc) {
+            lost++;
+            continue;
         }
-    } else if (n_dirty > 0u) {
-        lost = n_dirty;
+        memcpy(snap, b->data, bs);
+        if (ops->write_blocks(priv, b->lba, 1u, snap) < 0) lost++;
     }
 
     /* Phase 3: clear device slot (only if generation matches) and persist loss count */

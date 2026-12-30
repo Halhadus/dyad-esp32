@@ -331,7 +331,7 @@ static struct thread *pick_next(int core)
             }
         }
     }
-    uint64_t avg_vr = wsum ? (wsum_vr / wsum) : 0u;
+    uint64_t avg_vr = 0u;
 
     /* Pass 2: select best runnable thread honoring freeze, strict quota, EEVDF eligibility, RT misses, and gang hint */
     for (int i = 0; i < CONFIG_MAX_THREADS; i++) {
@@ -366,6 +366,10 @@ static struct thread *pick_next(int core)
         }
         bool cand_elig = true;
         if (t->policy == SCHED_EEVDF) {
+            if (wsum) {
+                avg_vr = wsum_vr / wsum;
+                wsum = 0;
+            }
             int64_t raw_lag_ms = ((int64_t)avg_vr - (int64_t)t->vruntime) / 1000;
             if (raw_lag_ms > 32767) raw_lag_ms = 32767;
             if (raw_lag_ms < -32768) raw_lag_ms = -32768;

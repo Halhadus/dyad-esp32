@@ -57,8 +57,6 @@ $(BUILD):
 	$(CC) $(CFLAGS) -c $< -o $@
 
 sched/elf.o: $(BUILD)/app_digests.h
-fs/littlefs/lfs.o: CFLAGS += -mno-longcalls
-fs/littlefs/lfs_util.o: CFLAGS += -mno-longcalls
 arch/xtensa/dsp.o arch/xtensa/debug.o \
 lib/string.o lib/printf.o mm/heap.o mm/slab.o mm/region.o \
 sched/kobj.o sched/checkpoint.o \

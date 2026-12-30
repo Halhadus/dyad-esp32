@@ -48,32 +48,39 @@ bool flash_secure_boot_enabled(void) { return ets_efuse_secure_boot_enabled() !=
 static IRAM_ATTR int flash_read_encrypted(uint32_t addr, void *buf, size_t len)
 {
     uint8_t *dst = buf;
+    uint32_t raw[256u / sizeof(uint32_t)];
     while (len) {
-        const uint32_t row = ALIGN_DOWN(addr, XTS_ROW);
-        const uint32_t page = ALIGN_DOWN(row, FLASH_PAGE);
-        uint32_t raw[XTS_ROW / sizeof(uint32_t)];
-        if (esp_rom_spiflash_read(row, raw, XTS_ROW) != 0) return -EIO;
-        bool erased = true;
-        for (size_t i = 0; i < ARRAY_SIZE(raw); i++) erased &= raw[i] == UINT32_MAX;
-        size_t take = MIN(len, XTS_ROW - (addr - row));
-        if (erased) {
-            memset(dst, 0xff, take);
-        } else {
-            if (mapped_page != page) {
-                /* Drop the old mapping even when rewriting the same physical page. */
-                REG_WRITE(FLASH_WINDOW_MMU_ENTRY, FLASH_MMU_INVALID);
-                mapped_page = UINT32_MAX;
-                memw();
-                if (Cache_Dbus_MMU_Set(0, FLASH_WINDOW, page, 64, 1, 0)) return -EIO;
-                Cache_Invalidate_Addr(FLASH_WINDOW, FLASH_PAGE);
-                mapped_page = page;
+        const uint32_t start = ALIGN_DOWN(addr, XTS_ROW);
+        const size_t offset = addr - start;
+        size_t batch = MIN(len, sizeof(raw) - offset);
+        /* Read ciphertext once per batch, while still testing every XTS row. */
+        if (esp_rom_spiflash_read(start, raw, (int32_t)ALIGN_UP(offset + batch, XTS_ROW)) != 0) return -EIO;
+        while (batch) {
+            const uint32_t row = ALIGN_DOWN(addr, XTS_ROW);
+            const uint32_t page = ALIGN_DOWN(row, FLASH_PAGE);
+            const uint32_t *words = raw + (row - start) / sizeof(raw[0]);
+            uint32_t all = UINT32_MAX;
+            for (size_t i = 0; i < XTS_ROW / sizeof(raw[0]); i++) all &= words[i];
+            size_t take = MIN(batch, XTS_ROW - (addr - row));
+            if (all == UINT32_MAX) {
+                memset(dst, 0xff, take);
+            } else {
+                if (mapped_page != page) {
+                    /* Drop the old mapping even when rewriting the same physical page. */
+                    REG_WRITE(FLASH_WINDOW_MMU_ENTRY, FLASH_MMU_INVALID);
+                    mapped_page = UINT32_MAX;
+                    memw();
+                    if (Cache_Dbus_MMU_Set(0, FLASH_WINDOW, page, 64, 1, 0)) return -EIO;
+                    Cache_Invalidate_Addr(FLASH_WINDOW, FLASH_PAGE);
+                    mapped_page = page;
+                }
+                memcpy(dst, (const void *)(uintptr_t)(FLASH_WINDOW + addr - page), take);
             }
-            const volatile uint8_t *src = (const volatile uint8_t *)(FLASH_WINDOW + addr - page);
-            for (size_t i = 0; i < take; i++) dst[i] = src[i];
+            addr += take;
+            dst += take;
+            len -= take;
+            batch -= take;
         }
-        addr += take;
-        dst += take;
-        len -= take;
     }
     return 0;
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
+import binascii
 import argparse, errno, struct, sys, time
 
 HOST_MAGIC0 = 0xA5
@@ -31,11 +32,7 @@ HC_EXEC_PROTECTED = 0x26
 HC_LINK_STATS = 0x40
 
 def crc16_ccitt(data: bytes, crc: int = 0) -> int:
-    for b in data:
-        crc ^= b << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xffff if crc & 0x8000 else (crc << 1) & 0xffff
-    return crc
+    return binascii.crc_hqx(data, crc)
 
 def frame(cmd: int, payload: bytes = b"") -> bytes:
     if len(payload) > 1272: raise ValueError("payload too large")

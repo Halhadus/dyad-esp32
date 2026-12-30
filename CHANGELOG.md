@@ -3,6 +3,14 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [0.9.009] - 2026-12-30
+
+- Run the LittleFS engine from flash to reclaim IRAM. Keep cache-sensitive flash operations in IRAM.
+- Batch raw reads used to detect erased encrypted flash rows and use aligned memory copies for mapped data.
+- Reduce host protocol timer reads and use the Python standard library for frame CRC16.
+- Defer EEVDF division until needed, speed up heap class selection and avoid repeated region searches.
+- Size the LittleFS lookahead bitmap to the partition and flush dirty blocks during removal with one sector of stack staging.
+
 ## [0.9.008] - 2026-12-29
 
 - Allocate 4096-byte RX and 1024-byte TX USB Vendor FIFOs in Vendor mode, with smaller built-in FIFOs under memory pressure. Batch IN transfers, service pending events during I/O, and serialize mode and role changes.
