@@ -189,18 +189,29 @@ int uart0_write(const char *s, size_t n)
     return uart0_write_bytes(s, n, u0_cfg.raw != 0);
 }
 
-int uart0_read_byte(void)
+/* Bound each interrupt-disabled RX burst to one full-speed USB packet. */
+XIP_TEXT size_t uart0_read_buf(uint8_t *buf, size_t n)
 {
     uint32_t f = spin_lock_irqsave(&uart_rx_lock);
-    int r = -1;
-    if (u0_rx_head != u0_rx_tail) {
-        r = (int)u0_rx_ring[u0_rx_tail];
-        u0_rx_tail = (u0_rx_tail + 1u) & (U0_RX_RING_SZ - 1u);
-    } else if ((REG_READ(UART_STATUS_REG(DR_UART0_BASE)) & UART_RXFIFO_CNT_MASK) != 0) {
-        r = (int)(REG_READ(UART_FIFO_REG(DR_UART0_BASE)) & 0xffu);
+    size_t got = 0;
+    n = MIN(n, 64u);
+    while (got < n && u0_rx_head != u0_rx_tail) {
+        size_t available = (u0_rx_head - u0_rx_tail) & (U0_RX_RING_SZ - 1u);
+        size_t span = MIN(MIN(n - got, available), U0_RX_RING_SZ - u0_rx_tail);
+        memcpy(buf + got, u0_rx_ring + u0_rx_tail, span);
+        u0_rx_tail = (u0_rx_tail + span) & (U0_RX_RING_SZ - 1u);
+        got += span;
     }
+    while (got < n && (REG_READ(UART_STATUS_REG(DR_UART0_BASE)) & UART_RXFIFO_CNT_MASK))
+        buf[got++] = (uint8_t)REG_READ(UART_FIFO_REG(DR_UART0_BASE));
     spin_unlock_irqrestore(&uart_rx_lock, f);
-    return r;
+    return got;
+}
+
+XIP_TEXT int uart0_read_byte(void)
+{
+    uint8_t byte;
+    return uart0_read_buf(&byte, 1) ? (int)byte : -1;
 }
 
 static XIP_TEXT int u0_open(void *priv, struct vfs_file *f, int flags)
@@ -247,9 +258,9 @@ static XIP_TEXT ssize_t u0_read(void *priv, struct vfs_file *f, void *buf, size_
     uint8_t *p = buf;
     size_t got = 0;
     while (got < n) {
-        int c = uart0_read_byte();
-        if (c < 0) break;
-        p[got++] = (uint8_t)c;
+        size_t chunk = uart0_read_buf(p + got, n - got);
+        if (!chunk) break;
+        got += chunk;
     }
     return (ssize_t)got;
 }

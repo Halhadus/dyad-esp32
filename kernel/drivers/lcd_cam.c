@@ -20,6 +20,7 @@ struct lcd_cam_state {
     uint8_t active_buf;
     uint8_t pins_attached;
     bool    tx_busy;
+    uint8_t tx_buf;
     uint16_t width, height;
     uint32_t fb_bytes;
     uint8_t *fb[3];
@@ -31,6 +32,7 @@ struct lcd_cam_state {
     spinlock_t lock;
 };
 
+static struct mutex lc_io_lock;
 static struct lcd_cam_state lc_st = { .tx_ch = -1, .rx_ch = -1, .lock = SPINLOCK_INIT };
 
 static void __attribute__((section(".iram1.text"))) lcd_cam_isr(void *arg)
@@ -46,7 +48,10 @@ static void __attribute__((section(".iram1.text"))) lcd_cam_isr(void *arg)
 
 static void lcd_tx_dma_done(int ch, enum gdma_dir dir, int status, void *arg)
 {
-    (void)ch; (void)dir; (void)arg;
+    (void)arg;
+    (void)gdma_set_callback(ch, dir, NULL, NULL);
+    (void)gdma_periph_stop(ch, dir);
+    pm_runtime_put(DYAD_PM_LCD_CAM);
     uint32_t f = spin_lock_irqsave(&lc_st.lock);
     lc_st.tx_busy = false;
     if (status == 0) lc_st.frames++;
@@ -58,9 +63,11 @@ static int lc_flush_tx(uint8_t buf_idx)
 {
     if (buf_idx >= 3u || !lc_st.fb[buf_idx] || !lc_st.fb_bytes) return -EINVAL;
     if (lc_st.mode == 3) return -EINVAL;
+    if (lc_st.fb_bytes > GDMA_MAX_TRANSFER) return -E2BIG;
     uint32_t f = spin_lock_irqsave(&lc_st.lock);
     if (lc_st.tx_busy) { spin_unlock_irqrestore(&lc_st.lock, f); return -EBUSY; }
     lc_st.tx_busy = true;
+    lc_st.tx_buf = buf_idx;
     spin_unlock_irqrestore(&lc_st.lock, f);
 
     if (lc_st.tx_ch < 0) lc_st.tx_ch = gdma_alloc_tx_prio(12u);
@@ -70,18 +77,35 @@ static int lc_flush_tx(uint8_t buf_idx)
         spin_unlock_irqrestore(&lc_st.lock, f);
         return -EBUSY;
     }
-    size_t len = MIN((size_t)lc_st.fb_bytes, (size_t)GDMA_MAX_CHUNK);
+    size_t len = lc_st.fb_bytes;
+    int r = pm_runtime_get(DYAD_PM_LCD_CAM);
+    if (r < 0) {
+        f = spin_lock_irqsave(&lc_st.lock);
+        lc_st.tx_busy = false;
+        spin_unlock_irqrestore(&lc_st.lock, f);
+        return r;
+    }
     (void)gdma_set_callback(lc_st.tx_ch, GDMA_DIR_TX, lcd_tx_dma_done, NULL);
-    int r = gdma_periph_start(lc_st.tx_ch, GDMA_PERI_LCDCAM, NULL, 0, lc_st.fb[buf_idx], len);
+    r = gdma_periph_start(lc_st.tx_ch, GDMA_PERI_LCDCAM, NULL, 0, lc_st.fb[buf_idx], len);
     if (r == 0) {
         REG_SET_BIT(LCD_CAM_LCD_USER_REG, BIT(27)); /* LCD_START */
         REG_SET_BIT(LCD_CAM_LC_DMA_INT_ENA_REG, BIT(0));
     } else {
+        (void)gdma_set_callback(lc_st.tx_ch, GDMA_DIR_TX, NULL, NULL);
+        pm_runtime_put(DYAD_PM_LCD_CAM);
         f = spin_lock_irqsave(&lc_st.lock);
         lc_st.tx_busy = false;
         spin_unlock_irqrestore(&lc_st.lock, f);
     }
     return r;
+}
+
+static bool lc_tx_busy(void)
+{
+    uint32_t f = spin_lock_irqsave(&lc_st.lock);
+    bool busy = lc_st.tx_busy;
+    spin_unlock_irqrestore(&lc_st.lock, f);
+    return busy;
 }
 
 static int lc_set_cfg(const struct dyad_lcd_cam_cfg *c)
@@ -171,7 +195,7 @@ static int lc_alloc_fb(struct dyad_lcd_fb_info *fi)
     uint64_t bytes64 = (uint64_t)fi->width * (uint64_t)fi->height * (uint64_t)(fi->bpp / 8u);
     if (bytes64 == 0u || bytes64 > 512u * 1024u) return -ENOMEM;
     size_t bytes = (size_t)bytes64;
-    if (lc_st.tx_busy) return -EBUSY;
+    if (lc_tx_busy()) return -EBUSY;
     size_t alloc_sz = ALIGN_UP(bytes, 32u);
     uint32_t mflags = (alloc_sz <= 16384u) ? (MEM_INTERNAL | MEM_DMA | MEM_ZERO) : (MEM_PSRAM | MEM_ZERO);
     for (int i = 0; i < 3; i++) {
@@ -184,7 +208,12 @@ static int lc_alloc_fb(struct dyad_lcd_fb_info *fi)
         if (!lc_st.fb[i]) break;
         got++;
     }
-    if (!got) return -ENOMEM;
+    if (!got) {
+        lc_st.fb_bytes = 0;
+        lc_st.num_bufs = 0;
+        lc_st.active_buf = 0;
+        return -ENOMEM;
+    }
     lc_st.fb_bytes = (uint32_t)bytes;
     lc_st.num_bufs = got;
     lc_st.active_buf = 0;
@@ -200,20 +229,28 @@ void lcd_convert_rgb565_to_gray(const uint16_t *src, uint8_t *dst, size_t pixels
     simd_img_rgb565_to_gray(src, dst, pixels);
 }
 
-static ssize_t lc_write(void *priv, struct vfs_file *f, const void *buf, size_t n)
+static ssize_t lc_write_locked(void *priv, struct vfs_file *f, const void *buf, size_t n)
 {
     (void)priv;
+    if (!n) return 0;
+    if (!buf || f->pos < 0) return -EINVAL;
     uint8_t *fb = lc_st.fb[lc_st.active_buf];
     if (!fb || !lc_st.fb_bytes || f->pos >= (off_t)lc_st.fb_bytes) return 0;
+    uint32_t irq = spin_lock_irqsave(&lc_st.lock);
+    bool busy = lc_st.tx_busy && lc_st.tx_buf == lc_st.active_buf;
+    spin_unlock_irqrestore(&lc_st.lock, irq);
+    if (busy) return -EBUSY;
     size_t cp = MIN(n, (size_t)(lc_st.fb_bytes - (uint32_t)f->pos));
     memcpy(fb + f->pos, buf, cp);
     f->pos += (off_t)cp;
     return (ssize_t)cp;
 }
 
-static ssize_t lc_read(void *priv, struct vfs_file *f, void *buf, size_t n)
+static ssize_t lc_read_locked(void *priv, struct vfs_file *f, void *buf, size_t n)
 {
     (void)priv;
+    if (!n) return 0;
+    if (!buf || f->pos < 0) return -EINVAL;
     uint8_t *fb = lc_st.fb[lc_st.active_buf];
     if (!fb || !lc_st.fb_bytes) {
         if (f->pos > 0) return 0;
@@ -233,11 +270,25 @@ static ssize_t lc_read(void *priv, struct vfs_file *f, void *buf, size_t n)
     return (ssize_t)cp;
 }
 
-static XIP_TEXT int lc_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void *arg)
+static int lc_swap_fb(void)
+{
+    uint8_t front = lc_st.active_buf;
+    if (!lc_st.fb[front]) return -EINVAL;
+    if (lc_st.mode != 3) {
+        int r = lc_flush_tx(front);
+        if (r < 0) return r;
+    }
+    if (lc_st.num_bufs > 1u)
+        lc_st.active_buf = (uint8_t)((front + 1u) % lc_st.num_bufs);
+    return 0;
+}
+
+static XIP_TEXT int lc_ioctl_locked(void *priv, struct vfs_file *f, uint32_t cmd, void *arg)
 {
     (void)priv; (void)f;
-    if (cmd == DYAD_LCD_CAM_CFG && arg) return lc_set_cfg(arg);
+    if (cmd == DYAD_LCD_CAM_CFG && arg) return lc_tx_busy() ? -EBUSY : lc_set_cfg(arg);
     if (cmd == DYAD_LCD_SET_TIMING && arg) {
+        if (lc_tx_busy()) return -EBUSY;
         extern int disp_validate_timing(const void *t, uint32_t *refresh_mhz_out);
         const struct dyad_lcd_timing *tm = arg;
         struct { uint16_t w, h, hbp, hfp, hsw, vbp, vfp, vsw; uint32_t pclk_hz; } dt = {
@@ -265,24 +316,17 @@ static XIP_TEXT int lc_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void 
             return -ENOSPC;
         return lc_alloc_fb(arg);
     }
-    if (cmd == DYAD_LCD_SWAP_FB) {
-        uint8_t front = lc_st.active_buf;
-        if (lc_st.num_bufs > 1u)
-            lc_st.active_buf = (uint8_t)((lc_st.active_buf + 1u) % lc_st.num_bufs);
-        if (lc_st.mode != 3 && lc_st.fb[front])
-            (void)lc_flush_tx(front);
-        lc_st.frames++;
-        return 0;
-    }
+    if (cmd == DYAD_LCD_SWAP_FB) return lc_swap_fb();
     if (cmd == DYAD_CAM_CAPTURE && arg) {
         if (lc_st.mode != 3 || !lc_st.fb[0]) return -EINVAL;
         uint32_t req = *(const uint32_t *)arg;
-        size_t len = MIN((size_t)req, (size_t)lc_st.fb_bytes);
-        if (len == 0) return -EINVAL;
-        if (len > GDMA_MAX_CHUNK) len = GDMA_MAX_CHUNK;
+        size_t len = req;
+        if (len == 0 || len > lc_st.fb_bytes) return -EINVAL;
+        if (len > GDMA_MAX_TRANSFER) return -E2BIG;
         if (lc_st.rx_ch < 0) lc_st.rx_ch = gdma_alloc_rx_prio(10u);
         if (lc_st.rx_ch < 0) return -EBUSY;
-        pm_runtime_get(DYAD_PM_LCD_CAM);
+        int pr = pm_runtime_get(DYAD_PM_LCD_CAM);
+        if (pr < 0) return pr;
         REG_WRITE(LCD_CAM_CAM_CTRL1_REG, (REG_READ(LCD_CAM_CAM_CTRL1_REG) & ~0xffffu) | ((uint32_t)(len - 1u) & 0xffffu));
         REG_SET_BIT(LCD_CAM_CAM_CTRL_REG, BIT(4)); /* CAM_UPDATE */
         memw();
@@ -314,9 +358,37 @@ static XIP_TEXT int lc_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void 
     return -ENOTTY;
 }
 
+static ssize_t lc_write(void *priv, struct vfs_file *f, const void *buf, size_t n)
+{
+    int rc = mutex_lock_timeout(&lc_io_lock, 0);
+    if (rc < 0) return rc;
+    ssize_t r = lc_write_locked(priv, f, buf, n);
+    mutex_unlock(&lc_io_lock);
+    return r;
+}
+
+static ssize_t lc_read(void *priv, struct vfs_file *f, void *buf, size_t n)
+{
+    int rc = mutex_lock_timeout(&lc_io_lock, 0);
+    if (rc < 0) return rc;
+    ssize_t r = lc_read_locked(priv, f, buf, n);
+    mutex_unlock(&lc_io_lock);
+    return r;
+}
+
+static int lc_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void *arg)
+{
+    int rc = mutex_lock_timeout(&lc_io_lock, 0);
+    if (rc < 0) return rc;
+    int r = lc_ioctl_locked(priv, f, cmd, arg);
+    mutex_unlock(&lc_io_lock);
+    return r;
+}
+
 static const struct dev_ops lc_ops = { .read = lc_read, .write = lc_write, .ioctl = lc_ioctl };
 static int lc_dev_init(void)
 {
+    mutex_init_named(&lc_io_lock, "lcd_cam", false, 0);
     comp_init(&lc_st.vsync_done);
     (void)irq_attach_ex(0, ETS_LCD_CAM_INTR_SOURCE, CPU_INT_PERIPH_LO, "lcd_cam", lcd_cam_isr, NULL, NULL);
     return dev_register("lcd_cam", &lc_ops, NULL, DEV_F_LOCAL_ONLY);

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <dyad/kernel.h>
+#include <dyad/host.h>
 #include <dyad/dev.h>
 #include <dyad/sync.h>
 #include <dyad/time.h>
@@ -195,20 +196,28 @@ int usb_cdc_write_polled(const char *s, size_t n)
     return total;
 }
 
-int usb_cdc_read_byte(void)
+/* Bound each interrupt-disabled RX burst to one full-speed USB packet. */
+XIP_TEXT size_t usb_cdc_read_buf(uint8_t *buf, size_t n)
 {
-    if (usb_otg_active()) return -1;
+    if (usb_otg_active()) return 0;
     uint32_t f = spin_lock_irqsave(&usb_cdc_lock);
-    if (!(REG_READ(USB_SJTAG_EP1_CONF_REG) & USB_SJTAG_RX_AVAIL)) {
-        spin_unlock_irqrestore(&usb_cdc_lock, f);
-        return -1;
+    size_t got = 0;
+    n = MIN(n, 64u);
+    while (got < n && (REG_READ(USB_SJTAG_EP1_CONF_REG) & USB_SJTAG_RX_AVAIL))
+        buf[got++] = (uint8_t)REG_READ(USB_SJTAG_EP1_REG);
+    if (got) {
+        usb_st.host_connected = 1;
+        usb_st.vbus_present = 1;
+        usb_st.rx_bytes += got;
     }
-    int byte = (int)(REG_READ(USB_SJTAG_EP1_REG) & 0xffu);
-    usb_st.host_connected = 1;
-    usb_st.vbus_present = 1;
-    usb_st.rx_bytes++;
     spin_unlock_irqrestore(&usb_cdc_lock, f);
-    return byte;
+    return got;
+}
+
+XIP_TEXT int usb_cdc_read_byte(void)
+{
+    uint8_t byte;
+    return usb_cdc_read_buf(&byte, 1) ? (int)byte : -1;
 }
 
 static XIP_TEXT int tty_open(void *priv, struct vfs_file *f, int flags)
@@ -240,9 +249,9 @@ static XIP_TEXT ssize_t tty_read(void *priv, struct vfs_file *f, void *buf, size
     uint8_t *p = buf;
     size_t got = 0;
     while (got < n) {
-        int c = usb_cdc_read_byte();
-        if (c < 0) break;
-        p[got++] = (uint8_t)c;
+        size_t chunk = usb_cdc_read_buf(p + got, n - got);
+        if (!chunk) break;
+        got += chunk;
     }
     return (ssize_t)got;
 }

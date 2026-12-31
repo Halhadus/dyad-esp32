@@ -7,6 +7,8 @@
 int main(void)
 {
     int fails = 0;
+    /* CCOUNT is core-local. Keep both ends of every sample on CPU0. */
+    if (dyad_syscall(SYS_sched_setaffinity, 0, 1u, 0, 0, 0, 0) < 0) return 1;
     struct dyad_sysinfo si = {0};
     struct dyad_meminfo mi = {0};
     int ok;

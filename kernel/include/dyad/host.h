@@ -52,6 +52,11 @@ enum host_cmd {
 #define HOST_FLAG_RESP 0x80u
 #define HOST_FLAG_ERR  0x40u
 
+size_t uart0_read_buf(uint8_t *buf, size_t n);
+size_t usb_cdc_read_buf(uint8_t *buf, size_t n);
+int uart0_read_byte(void);
+int usb_cdc_read_byte(void);
+
 void host_init(void);
 void host_send_console(const char *data, size_t len);
 void host_poll(void);

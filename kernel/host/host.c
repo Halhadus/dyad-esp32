@@ -10,10 +10,8 @@
 #include <dyad/shell.h>
 #include "otg.h"
 
-extern int usb_cdc_read_byte(void);
 extern int usb_cdc_write(const char *s, size_t n);
 extern void dyad_reset(void);
-extern int uart0_read_byte(void);
 extern int uart0_write_bytes(const char *s, size_t n, bool raw);
 extern unsigned smp_online_count(void);
 
@@ -274,27 +272,42 @@ static void poll_channel(bool uart)
     int idx = uart ? 1 : 0;
     if (pos && ktime_get_us() - byte_last_us[idx] > 1000000LL) pos = 0;
     bool received = false;
-    for (size_t budget = 0; budget < HOST_FRAME_MAX; budget++) {
-        int c = uart ? uart0_read_byte() : usb_cdc_read_byte();
-        if (c < 0) break;
-        received = true;
-        if (!pos && c != HOST_MAGIC0) {
-            bin_active[idx] = false;
-            shell_input_byte(uart, c);
-            continue;
+    for (size_t budget = 0; budget < HOST_FRAME_MAX;) {
+        /* Do not read ahead across a frame or shell command boundary. */
+        if (pos >= 6) {
+            size_t total = 8u + buf[4] + ((size_t)buf[5] << 8);
+            size_t want = MIN(total - pos, HOST_FRAME_MAX - budget);
+            size_t got = uart ? uart0_read_buf(buf + pos, want) : usb_cdc_read_buf(buf + pos, want);
+            if (!got) break;
+            received = true;
+            pos += got;
+            budget += got;
+        } else {
+            int c = uart ? uart0_read_byte() : usb_cdc_read_byte();
+            if (c < 0) break;
+            received = true;
+            budget++;
+            if (!pos && c != HOST_MAGIC0) {
+                bin_active[idx] = false;
+                shell_input_byte(uart, c);
+                continue;
+            }
+            if (pos == 1 && c != HOST_MAGIC1) {
+                bin_active[idx] = false;
+                if (c == HOST_MAGIC0) { shell_input_byte(uart, HOST_MAGIC0); pos = 1; continue; }
+                pos = 0;
+                shell_input_byte(uart, HOST_MAGIC0);
+                shell_input_byte(uart, c);
+                continue;
+            }
+            buf[pos++] = (uint8_t)c;
+            if (pos < 6) continue;
+            if ((size_t)(buf[4] | ((uint16_t)buf[5] << 8)) > sizeof(buffers[0]) - 8) {
+                pos = 0;
+                continue;
+            }
         }
-        if (pos == 1 && c != HOST_MAGIC1) {
-            bin_active[idx] = false;
-            if (c == HOST_MAGIC0) { shell_input_byte(uart, HOST_MAGIC0); pos = 1; continue; }
-            pos = 0;
-            shell_input_byte(uart, HOST_MAGIC0);
-            shell_input_byte(uart, c);
-            continue;
-        }
-        buf[pos++] = (uint8_t)c;
-        if (pos < 6) continue;
         uint16_t len = buf[4] | ((uint16_t)buf[5] << 8);
-        if (len > sizeof(buffers[0]) - 8) { pos = 0; continue; }
         if (pos != 8u + len) continue;
         uint16_t crc = buf[6 + len] | ((uint16_t)buf[7 + len] << 8);
         if (buf[3] == 0 && crc16_ccitt(0, buf, 6 + len) == crc) {

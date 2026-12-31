@@ -155,6 +155,26 @@ static void test_dma(void)
     puts("[PASS] GDMA polling observes whole-chain TX completion and rejects errors");
 }
 
+static void test_dma_periph_chain(void)
+{
+    void *rx = (void *)(uintptr_t)0x3fc90000u;
+    const void *tx = (const void *)(uintptr_t)0x3fca0000u;
+    const size_t n = GDMA_MAX_CHUNK + 64u;
+    assert(gdma_periph_start(0, GDMA_PERI_SPI2, rx, n, NULL, 0) == 0);
+    assert((in_descs[0][0].ctrl & 0xfffu) == GDMA_MAX_CHUNK);
+    assert((in_descs[0][1].ctrl & 0xfffu) == 64 && in_descs[0][1].next_addr == 0);
+    assert(in_descs[0][1].buf_addr == (uint32_t)(uintptr_t)rx + GDMA_MAX_CHUNK);
+    assert(gdma_periph_stop(0, GDMA_DIR_RX) == 0 && pm_refs[DYAD_PM_GDMA] == 0);
+    assert(gdma_periph_start(0, GDMA_PERI_SPI2, NULL, 0, tx, n) == 0);
+    assert(!(out_descs[0][0].ctrl & GDMA_DESC_SUC_EOF) && (out_descs[0][1].ctrl & GDMA_DESC_SUC_EOF));
+    assert(gdma_periph_stop(0, GDMA_DIR_TX) == 0 && pm_refs[DYAD_PM_GDMA] == 0);
+    assert(gdma_periph_start(0, GDMA_PERI_SPI2, rx, n, (void *)1, n) == -EINVAL);
+    assert(gdma_periph_start(0, GDMA_PERI_SPI2, rx, GDMA_MAX_TRANSFER + 1, NULL, 0) == -E2BIG);
+    assert(gdma_periph_start(0, GDMA_PERI_SPI2, NULL, 0, NULL, 0) == -EINVAL);
+    assert(ch_rx_peri[0] == -1 && ch_tx_peri[0] == -1 && pm_refs[DYAD_PM_GDMA] == 0);
+    puts("[PASS] GDMA contiguous transfers form complete chains and reject invalid duplex requests");
+}
+
 static void test_wcl_readback(void)
 {
     assert(wcl_address_readback(0x4038ff24, 0x4038ff24, false));
@@ -176,5 +196,6 @@ int main(void)
     test_timer();
     test_dma_copy_teardown();
     test_dma();
+    test_dma_periph_chain();
     return 0;
 }

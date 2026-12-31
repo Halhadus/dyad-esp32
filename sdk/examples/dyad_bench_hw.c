@@ -3,6 +3,13 @@
 #include "bench_gdma.h"
 #include "bench_common.h"
 
+static uint32_t monotonic_us(void)
+{
+    struct dyad_timespec ts = {0};
+    if (dyad_syscall(SYS_clock_gettime, DYAD_CLOCK_MONOTONIC, (long)&ts, 0, 0, 0, 0) < 0) return 0;
+    return (uint32_t)ts.tv_sec * 1000000u + (uint32_t)ts.tv_nsec / 1000u;
+}
+
 static void spin_ms(uint32_t ms)
 {
     struct dyad_timespec ts = { .tv_sec = 0, .tv_nsec = (int32_t)(ms * 1000000u) };
@@ -336,28 +343,41 @@ int main(void)
     struct dyad_stat st = {0};
     struct dyad_statfs sfs = {0};
     struct dyad_dirent de[4];
+    uint32_t fs_start = monotonic_us();
     dyad_syscall(SYS_unlink, (long)f1, 0, 0, 0, 0, 0);
     dyad_syscall(SYS_unlink, (long)f2, 0, 0, 0, 0, 0);
     dyad_syscall(SYS_rmdir, (long)dir, 0, 0, 0, 0, 0);
     int fs_ok = (dyad_syscall(SYS_mkdir, (long)dir, 0755, 0, 0, 0, 0) == 0);
+    uint32_t create_start = monotonic_us();
     fd = dyad_open(f1, DYAD_O_RDWR | DYAD_O_CREAT | DYAD_O_EXCL, 0644);
-    fs_ok = fs_ok && (fd >= 0 &&
-                      dyad_write(fd, fb, 16) == 16 &&
-                      dyad_syscall(SYS_fsync, fd, 0, 0, 0, 0, 0) == 0 &&
-                      dyad_syscall(SYS_lseek, fd, 0, DYAD_SEEK_SET, 0, 0, 0) == 0 &&
-                      dyad_read(fd, fr, 16) == 16 && eq(fb, fr, 16) &&
-                      dyad_syscall(SYS_fstat, fd, (long)&st, 0, 0, 0, 0) == 0 && st.st_size == 16);
-    if (fd >= 0) dyad_close(fd);
-    fs_ok = fs_ok && (dyad_syscall(SYS_rename, (long)f1, (long)f2, 0, 0, 0, 0) == 0 &&
-                      dyad_syscall(SYS_stat, (long)f2, (long)&st, 0, 0, 0, 0) == 0 && st.st_size == 16 &&
-                      dyad_syscall(SYS_statfs, (long)"/", (long)&sfs, 0, 0, 0, 0) == 0 && sfs.f_blocks > 0);
-    int dfd = dyad_open(dir, DYAD_O_RDONLY | DYAD_O_DIRECTORY, 0);
+    uint32_t open_end = monotonic_us();
+    int write_ok = fd >= 0 && dyad_write(fd, fb, 16) == 16;
+    uint32_t write_end = monotonic_us();
+    int sync_ok = fd >= 0 && dyad_syscall(SYS_fsync, fd, 0, 0, 0, 0, 0) == 0;
+    uint32_t sync_end = monotonic_us();
+    fs_ok = fs_ok && write_ok && sync_ok &&
+            dyad_syscall(SYS_lseek, fd, 0, DYAD_SEEK_SET, 0, 0, 0) == 0 &&
+            dyad_read(fd, fr, 16) == 16 && eq(fb, fr, 16) &&
+            dyad_syscall(SYS_fstat, fd, (long)&st, 0, 0, 0, 0) == 0 && st.st_size == 16;
+    if (fd >= 0 && dyad_close(fd) < 0) fs_ok = 0;
+    uint32_t rename_start = monotonic_us();
+    fs_ok = fs_ok && dyad_syscall(SYS_rename, (long)f1, (long)f2, 0, 0, 0, 0) == 0 &&
+            dyad_syscall(SYS_stat, (long)f2, (long)&st, 0, 0, 0, 0) == 0 && st.st_size == 16;
+    uint32_t statfs_start = monotonic_us();
+    fs_ok = fs_ok && dyad_syscall(SYS_statfs, (long)"/", (long)&sfs, 0, 0, 0, 0) == 0 && sfs.f_blocks > 0;
+    uint32_t statfs_end = monotonic_us();
+    int dfd = (int)dyad_open(dir, DYAD_O_RDONLY | DYAD_O_DIRECTORY, 0);
     int dn = (dfd >= 0) ? (int)dyad_syscall(SYS_getdents, dfd, (long)de, sizeof(de), 0, 0, 0) : -1;
-    if (dfd >= 0) dyad_close(dfd);
+    if (dfd >= 0 && dyad_close(dfd) < 0) fs_ok = 0;
     fs_ok = fs_ok && (dn > 0);
-    dyad_syscall(SYS_unlink, (long)f2, 0, 0, 0, 0, 0);
-    dyad_syscall(SYS_rmdir, (long)dir, 0, 0, 0, 0, 0);
-    log_kv("lfs_crud", fs_ok, "free_blk", sfs.f_bfree, NULL, 0);
+    long unlink_rc = dyad_syscall(SYS_unlink, (long)f2, 0, 0, 0, 0, 0);
+    long rmdir_rc = dyad_syscall(SYS_rmdir, (long)dir, 0, 0, 0, 0, 0);
+    fs_ok = fs_ok && unlink_rc == 0 && rmdir_rc == 0;
+    uint32_t fs_end = monotonic_us();
+    log_kv("lfs_crud", fs_ok, "free_blk", sfs.f_bfree, "us", fs_end - fs_start);
+    log_kv("lfs_open_write", fs_ok, "open_us", open_end - create_start, "write_us", write_end - open_end);
+    log_kv("lfs_sync_rename", fs_ok, "sync_us", sync_end - write_end, "rename_stat_us", statfs_start - rename_start);
+    log_kv("lfs_statfs", fs_ok, "us", statfs_end - statfs_start, NULL, 0);
     if (!fs_ok) fails++;
 
     /* 10. /proc read sweep */

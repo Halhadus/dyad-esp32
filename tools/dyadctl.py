@@ -37,6 +37,7 @@ HC_LINK_STATS = 0x40
 
 HOST_PAYLOAD_MAX = 1272
 FS_CHUNK_SIZE = 1024
+FS_WRITE_CHUNK_SIZE = HOST_PAYLOAD_MAX - 4
 O_RDONLY = 0x0000
 O_WRONLY = 0x0001
 O_CREAT = 0x0200
@@ -121,7 +122,7 @@ def remote_file(ser, path, flags):
 def upload(ser, source, remote):
     sent = 0
     with remote_file(ser, remote, O_WRONLY | O_CREAT | O_TRUNC) as handle:
-        while chunk := source.read(FS_CHUNK_SIZE):
+        while chunk := source.read(FS_WRITE_CHUNK_SIZE):
             _, _, result = xfer(ser, HC_FS_WRITE, handle + chunk)
             if struct.unpack("<i", result)[0] != len(chunk):
                 raise IOError("short filesystem write")
@@ -171,7 +172,8 @@ def main():
     p.add_argument("--port", "-p", required=True)
     p.add_argument("--baud", "-b", type=int, default=115200)
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("ping")
+    ping = sub.add_parser("ping")
+    ping.add_argument("--count", type=int, default=1)
     sub.add_parser("info")
     sub.add_parser("mem")
     sub.add_parser("crash")
@@ -216,8 +218,17 @@ def main():
     import serial
     with serial.Serial(a.port, a.baud, timeout=2.0) as ser:
         if a.cmd == "ping":
-            _, fl, d = xfer(ser, HC_PING)
+            if a.count < 1: p.error("--count must be positive")
+            samples = []
+            for _ in range(a.count):
+                start = time.perf_counter()
+                _, fl, d = xfer(ser, HC_PING)
+                samples.append((time.perf_counter() - start) * 1000)
+                if d != b"PONG": raise RuntimeError("invalid ping response")
             print(d.decode(errors="replace"), f"(err={bool(fl & 0x40)})")
+            if a.count > 1:
+                import statistics
+                print(f"{a.count} replies: min={min(samples):.3f} ms median={statistics.median(samples):.3f} ms max={max(samples):.3f} ms")
         elif a.cmd == "info":
             _, _, d = xfer(ser, HC_SYSINFO)
             k, v, b, cpus, secure, nprocs, mhz, temp, l0, l1, cstate, up = struct.unpack_from("<16s16s32sBBHHhBBBxI", d, 0)

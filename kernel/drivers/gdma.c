@@ -516,7 +516,8 @@ int gdma_wait_fence(int ch, enum gdma_dir dir, ktime_t timeout_us)
 int gdma_periph_start_sg(int ch, enum gdma_dir dir, uint32_t peri_id,
                          const struct gdma_sg_item *items, int count, bool cyclic)
 {
-    if (ch < 0 || ch >= GDMA_MAX_CH || !items || count <= 0 || count > GDMA_MAX_DESCS) return -EINVAL;
+    if (ch < 0 || ch >= GDMA_MAX_CH || !items || count <= 0 || count > GDMA_MAX_DESCS ||
+        (dir != GDMA_DIR_RX && dir != GDMA_DIR_TX) || peri_id > GDMA_PERI_RMT) return -EINVAL;
     size_t total = 0;
     uintptr_t ps_addrs[GDMA_MAX_DESCS];
     size_t ps_lens[GDMA_MAX_DESCS];
@@ -609,18 +610,40 @@ int gdma_periph_start_sg(int ch, enum gdma_dir dir, uint32_t peri_id,
     return 0;
 }
 
+static XIP_TEXT int gdma_periph_start_chain(int ch, enum gdma_dir dir, uint32_t peri_id, void *buf, size_t len)
+{
+    struct gdma_sg_item items[GDMA_MAX_DESCS];
+    int count = 0;
+    for (size_t off = 0; off < len;) {
+        size_t chunk = MIN(len - off, (size_t)GDMA_MAX_CHUNK);
+        items[count++] = (struct gdma_sg_item){ (uint8_t *)buf + off, chunk };
+        off += chunk;
+    }
+    return gdma_periph_start_sg(ch, dir, peri_id, items, count, false);
+}
+
+static int gdma_periph_start_buf(int ch, enum gdma_dir dir, uint32_t peri_id, void *buf, size_t len)
+{
+    if (len > GDMA_MAX_CHUNK) return gdma_periph_start_chain(ch, dir, peri_id, buf, len);
+    struct gdma_sg_item item = { buf, len };
+    return gdma_periph_start_sg(ch, dir, peri_id, &item, 1, false);
+}
+
 int gdma_periph_start(int ch, uint32_t peri_id, void *rx_buf, size_t rx_len,
                       const void *tx_buf, size_t tx_len)
 {
+    if ((!!rx_buf != !!rx_len) || (!!tx_buf != !!tx_len) || (!rx_len && !tx_len)) return -EINVAL;
+    if (rx_len > GDMA_MAX_TRANSFER || tx_len > GDMA_MAX_TRANSFER) return -E2BIG;
+    if ((rx_len && !is_internal_sram(rx_buf, rx_len) && !is_ext_psram(rx_buf, rx_len)) ||
+        (tx_len && !is_internal_sram(tx_buf, tx_len) && !is_ext_psram(tx_buf, tx_len))) return -EINVAL;
     int r = 0;
-    if (rx_buf && rx_len) {
-        struct gdma_sg_item it = { rx_buf, rx_len };
-        r = gdma_periph_start_sg(ch, GDMA_DIR_RX, peri_id, &it, 1, false);
+    if (rx_len) {
+        r = gdma_periph_start_buf(ch, GDMA_DIR_RX, peri_id, rx_buf, rx_len);
         if (r < 0) return r;
     }
-    if (tx_buf && tx_len) {
-        struct gdma_sg_item it = { (void *)tx_buf, tx_len };
-        r = gdma_periph_start_sg(ch, GDMA_DIR_TX, peri_id, &it, 1, false);
+    if (tx_len) {
+        r = gdma_periph_start_buf(ch, GDMA_DIR_TX, peri_id, (void *)tx_buf, tx_len);
+        if (r < 0 && rx_len) gdma_periph_stop(ch, GDMA_DIR_RX);
     }
     return r;
 }

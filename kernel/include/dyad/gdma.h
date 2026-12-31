@@ -7,6 +7,7 @@
 #define GDMA_MAX_CH       5
 #define GDMA_MAX_CHUNK    4064u
 #define GDMA_MAX_DESCS    16
+#define GDMA_MAX_TRANSFER (GDMA_MAX_DESCS * GDMA_MAX_CHUNK)
 #define GDMA_BOUNCE_MAX   2048u
 #define GDMA_ASYNC_QMAX   8
 

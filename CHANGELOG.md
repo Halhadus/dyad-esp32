@@ -3,6 +3,15 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [0.9.011] - 2026-12-31
+
+- Pin the outer LittleFS transaction to CPU0, serialize quota checks with writes and metadata changes, and skip unchanged owner-map persistence.
+- Enforce append-at-EOF semantics, propagate filesystem traversal and size errors, and avoid repeated size probes after successful writes.
+- Build contiguous GDMA peripheral transfers across the existing descriptor chain, validate both directions before start and roll back partial duplex setup.
+- Serialize LCD/camera buffer operations, send complete supported frames and propagate busy or oversized requests instead of silently truncating them.
+- Drain binary host frames and serial reads in bounded RX bursts; use the available host frame payload for uploads.
+- Pin core cycle measurements and report individual filesystem phase timings. Add multi-ping latency measurements and upload frame-boundary tests.
+
 ## [0.9.010] - 2026-12-30
 
 - Add host file downloads and compare upload/download bytes in QEMU.

@@ -21,19 +21,16 @@ static struct thread *fs_pinned_thread;
 static int bd_lock(const struct lfs_config *cfg)
 {
     (void)cfg;
+    if (mutex_lock_timeout(&fs_lock, 0) < 0) return LFS_ERR_IO;
+    if (fs_lock.recursion > 1) return 0;
     struct thread *t = current_thread();
-    uint32_t old_mask = 0;
-    bool pinned = false;
-    if (t && smp_online_count() > 1u && cpu_id() != 0) {
-        old_mask = t->cpumask;
-        uint32_t c0 = 1u;
-        if (thread_set_affinity(t->tid, c0) == 0) {
-            pinned = true;
-            while (cpu_id() != 0) sched_yield();
+    if (t && smp_online_count() > 1u && (t->cpumask != 1u || cpu_id() != 0)) {
+        uint32_t old_mask = t->cpumask;
+        if (thread_set_affinity(t->tid, 1u) < 0) {
+            mutex_unlock(&fs_lock);
+            return LFS_ERR_IO;
         }
-    }
-    mutex_lock(&fs_lock);
-    if (pinned) {
+        while (cpu_id() != 0) sched_yield();
         fs_saved_cpumask = old_mask;
         fs_pinned_thread = t;
     }
@@ -43,6 +40,10 @@ static int bd_lock(const struct lfs_config *cfg)
 static int bd_unlock(const struct lfs_config *cfg)
 {
     (void)cfg;
+    if (fs_lock.recursion > 1) {
+        mutex_unlock(&fs_lock);
+        return 0;
+    }
     struct thread *t = fs_pinned_thread;
     uint32_t old_mask = fs_saved_cpumask;
     fs_pinned_thread = NULL;
@@ -118,6 +119,7 @@ static int lfs_map_err(int r)
     case LFS_ERR_NOMEM: return -ENOMEM;
     case LFS_ERR_NAMETOOLONG: return -ENAMETOOLONG;
     case LFS_ERR_INVAL: return -EINVAL;
+    case LFS_ERR_FBIG: return -EFBIG;
     default: return -EIO;
     }
 }
@@ -131,6 +133,8 @@ struct lfs_owner_ent {
 };
 static struct lfs_owner_ent lfs_owners[LFS_OWNER_MAX];
 static spinlock_t lfs_owner_lock = SPINLOCK_INIT;
+/* Protected by the outer filesystem transaction lock. */
+static bool lfs_owner_dirty;
 
 static bool lfs_is_fsq_path(const char *path)
 {
@@ -168,7 +172,7 @@ static int lfs_owner_lookup(const char *path, int fallback_rg)
 
 static void lfs_owner_save(void)
 {
-    if (!lfs_mounted) return;
+    if (!lfs_mounted || !lfs_owner_dirty) return;
     struct lfs_owner_ent snap[LFS_OWNER_MAX];
     uint32_t fl = spin_lock_irqsave(&lfs_owner_lock);
     memcpy(snap, lfs_owners, sizeof(snap));
@@ -181,10 +185,10 @@ static void lfs_owner_save(void)
     if (lfs_file_opencfg(&g_lfs, &f, "/etc/.fsq.tmp",
                          LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC, &cfg) == LFS_ERR_OK) {
         lfs_ssize_t w = lfs_file_write(&g_lfs, &f, snap, sizeof(snap));
-        int sr = lfs_file_sync(&g_lfs, &f);
         int cr = lfs_file_close(&g_lfs, &f);
-        if (w == (lfs_ssize_t)sizeof(snap) && sr == LFS_ERR_OK && cr == LFS_ERR_OK)
-            (void)lfs_rename(&g_lfs, "/etc/.fsq.tmp", "/etc/.fsq");
+        if (w == (lfs_ssize_t)sizeof(snap) && cr == LFS_ERR_OK &&
+            lfs_rename(&g_lfs, "/etc/.fsq.tmp", "/etc/.fsq") == LFS_ERR_OK)
+            lfs_owner_dirty = false;
         else
             (void)lfs_remove(&g_lfs, "/etc/.fsq.tmp");
     }
@@ -215,7 +219,10 @@ static void lfs_owner_set(const char *path, int rg)
     uint32_t fl = spin_lock_irqsave(&lfs_owner_lock);
     for (int i = 0; i < LFS_OWNER_MAX; i++) {
         if (lfs_owners[i].used && lfs_owners[i].hash == h) {
-            lfs_owners[i].owner_rg = (int8_t)rg;
+            if (lfs_owners[i].owner_rg != (int8_t)rg) {
+                lfs_owners[i].owner_rg = (int8_t)rg;
+                lfs_owner_dirty = true;
+            }
             spin_unlock_irqrestore(&lfs_owner_lock, fl);
             return;
         }
@@ -225,6 +232,7 @@ static void lfs_owner_set(const char *path, int rg)
         lfs_owners[free_i].hash = h;
         lfs_owners[free_i].owner_rg = (int8_t)rg;
         lfs_owners[free_i].used = 1u;
+        lfs_owner_dirty = true;
     }
     spin_unlock_irqrestore(&lfs_owner_lock, fl);
 }
@@ -238,6 +246,7 @@ static void lfs_owner_clear(const char *path)
             lfs_owners[i].used = 0u;
             lfs_owners[i].hash = 0u;
             lfs_owners[i].owner_rg = 0;
+            lfs_owner_dirty = true;
             break;
         }
     }
@@ -266,7 +275,8 @@ static void lfs_owner_move(const char *oldp, const char *newp)
         changed = true;
     }
     spin_unlock_irqrestore(&lfs_owner_lock, fl);
-    if (changed) lfs_owner_save();
+    if (changed) lfs_owner_dirty = true;
+    lfs_owner_save();
 }
 
 struct lfs_handle {
@@ -301,17 +311,19 @@ static int lfs_open_v(struct vfs_mount *m, struct vfs_file *f, const char *path,
 
     struct proc *cp = proc_current();
     int caller_rg = cp ? cp->rgroup_id : 0;
+    struct lfs_handle *h = kzalloc(sizeof(*h), MEM_INTERNAL);
+    if (!h) return -ENOMEM;
     struct lfs_info pre;
     bool track_storage = acc != DYAD_O_RDONLY || (flags & DYAD_O_CREAT);
+    if (track_storage && bd_lock(&lfs_cfg) < 0) { kfree(h); return -EIO; }
     bool existed = track_storage && lfs_stat(&g_lfs, path, &pre) == LFS_ERR_OK && pre.type == LFS_TYPE_REG;
     int owner_rg = existed ? lfs_owner_lookup(path, caller_rg) : caller_rg;
 
-    struct lfs_handle *h = kzalloc(sizeof(*h), MEM_INTERNAL);
-    if (!h) return -ENOMEM;
     h->cfg.buffer = h->buf;
     h->owner_rg = (int8_t)owner_rg;
     int r = lfs_file_opencfg(&g_lfs, &h->file, path, lf, &h->cfg);
     if (r < 0) {
+        if (track_storage) bd_unlock(&lfs_cfg);
         kfree(h);
         int mr = lfs_map_err(r);
         if (mr == -EIO) klog_warn("fs", "littlefs open failed (%d)", r);
@@ -323,6 +335,7 @@ static int lfs_open_v(struct vfs_mount *m, struct vfs_file *f, const char *path,
     }
     if (existed && (flags & DYAD_O_TRUNC) && acc != DYAD_O_RDONLY && pre.size > 0)
         rgroup_charge_storage(owner_rg, -(ssize_t)pre.size);
+    if (track_storage) bd_unlock(&lfs_cfg);
     f->priv = h;
     return 0;
 }
@@ -350,23 +363,43 @@ static ssize_t lfs_write_v(struct vfs_file *f, const void *buf, size_t n)
     if (n && !buf) return -EINVAL;
     struct lfs_handle *h = f->priv;
     if (!h) return -EINVAL;
+    if (!n) return 0;
+    if (n > LFS_FILE_MAX) return -EFBIG;
+    if (bd_lock(&lfs_cfg) < 0) return -EIO;
     int rg = (int)h->owner_rg;
     lfs_soff_t old_sz = lfs_file_size(&g_lfs, &h->file);
-    lfs_soff_t cur_pos = (f->flags & DYAD_O_APPEND) ? old_sz : lfs_file_tell(&g_lfs, &h->file);
-    size_t growth = n;
-    if (old_sz >= 0 && cur_pos >= 0) {
-        if (n > SIZE_MAX - (size_t)cur_pos) return -EFBIG;
-        size_t end_pos = (size_t)cur_pos + n;
-        growth = end_pos > (size_t)old_sz ? (end_pos - (size_t)old_sz) : 0u;
+    lfs_soff_t cur_pos = lfs_file_tell(&g_lfs, &h->file);
+    if (old_sz < 0 || cur_pos < 0) {
+        bd_unlock(&lfs_cfg);
+        return lfs_map_err(old_sz < 0 ? old_sz : cur_pos);
     }
-    if (growth && !rgroup_check_storage(rg, growth)) return -ENOSPC;
+    bool append_seek = (f->flags & DYAD_O_APPEND) && cur_pos != old_sz;
+    if (append_seek) cur_pos = old_sz;
+    if (n > (size_t)LFS_FILE_MAX - (size_t)cur_pos) {
+        bd_unlock(&lfs_cfg);
+        return -EFBIG;
+    }
+    size_t end_pos = (size_t)cur_pos + n;
+    size_t growth = end_pos > (size_t)old_sz ? end_pos - (size_t)old_sz : 0;
+    if (growth && !rgroup_check_storage(rg, growth)) {
+        bd_unlock(&lfs_cfg);
+        return -ENOSPC;
+    }
+    if (append_seek) {
+        lfs_soff_t pos = lfs_file_seek(&g_lfs, &h->file, 0, LFS_SEEK_END);
+        if (pos < 0) {
+            bd_unlock(&lfs_cfg);
+            return lfs_map_err((int)pos);
+        }
+    }
     lfs_ssize_t r = lfs_file_write(&g_lfs, &h->file, buf, (lfs_size_t)n);
-    if (r < 0) klog_err("fs", "littlefs file write failed (%ld)", (long)r);
-    else if (r > 0) {
-        lfs_soff_t new_sz = lfs_file_size(&g_lfs, &h->file);
-        if (old_sz >= 0 && new_sz > old_sz)
-            rgroup_charge_storage(rg, (ssize_t)(new_sz - old_sz));
+    if (r > 0) {
+        size_t written_end = (size_t)cur_pos + (size_t)r;
+        if (written_end > (size_t)old_sz)
+            rgroup_charge_storage(rg, (ssize_t)(written_end - (size_t)old_sz));
     }
+    bd_unlock(&lfs_cfg);
+    if (r < 0) klog_err("fs", "littlefs file write failed (%ld)", (long)r);
     return r < 0 ? lfs_map_err((int)r) : (ssize_t)r;
 }
 
@@ -412,10 +445,13 @@ static int lfs_stat_v(struct vfs_mount *m, const char *path, struct dyad_stat *s
 static int lfs_unlink_v(struct vfs_mount *m, const char *path)
 {
     (void)m;
+    if (bd_lock(&lfs_cfg) < 0) return -EIO;
     struct lfs_info info;
     int r = lfs_stat(&g_lfs, path, &info);
-    if (r < 0) return lfs_map_err(r);
-    if (info.type == LFS_TYPE_DIR) return -EISDIR;
+    if (r < 0 || info.type == LFS_TYPE_DIR) {
+        bd_unlock(&lfs_cfg);
+        return r < 0 ? lfs_map_err(r) : -EISDIR;
+    }
     struct proc *p = proc_current();
     int owner_rg = lfs_owner_lookup(path, p ? p->rgroup_id : 0);
     int ur = lfs_remove(&g_lfs, path);
@@ -426,6 +462,7 @@ static int lfs_unlink_v(struct vfs_mount *m, const char *path)
             lfs_owner_save();
         }
     }
+    bd_unlock(&lfs_cfg);
     return lfs_map_err(ur);
 }
 
@@ -448,9 +485,11 @@ static int lfs_mkdir_v(struct vfs_mount *m, const char *path, int mode)
 static int lfs_rename_v(struct vfs_mount *m, const char *oldp, const char *newp)
 {
     (void)m;
+    if (bd_lock(&lfs_cfg) < 0) return -EIO;
     int r = lfs_rename(&g_lfs, oldp, newp);
     if (r == LFS_ERR_OK && !lfs_is_fsq_path(oldp) && !lfs_is_fsq_path(newp))
         lfs_owner_move(oldp, newp);
+    bd_unlock(&lfs_cfg);
     return lfs_map_err(r);
 }
 
@@ -486,6 +525,7 @@ static int lfs_statfs_v(struct vfs_mount *m, struct dyad_statfs *st)
     (void)m;
     if (!st) return -EINVAL;
     lfs_ssize_t used = lfs_fs_size(&g_lfs);
+    if (used < 0) return lfs_map_err((int)used);
     st->f_bsize = FLASH_SECTOR_SIZE;
     st->f_blocks = lfs_cfg.block_count;
     st->f_bfree = (used >= 0 && (uint32_t)used <= lfs_cfg.block_count) ? (lfs_cfg.block_count - (uint32_t)used) : 0;
@@ -523,7 +563,7 @@ static bool partition_erased(void)
 
 int lfs_mount_root(void)
 {
-    mutex_init(&fs_lock);
+    mutex_init_named(&fs_lock, "littlefs", true, 0);
     int r = lfs_mount(&g_lfs, &lfs_cfg);
     if (r == LFS_ERR_CORRUPT && partition_erased()) {
         r = lfs_format(&g_lfs, &lfs_cfg);
