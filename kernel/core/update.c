@@ -41,7 +41,7 @@ extern void Cache_Invalidate_DCache_All(void);
 #define SB_SIG_SECTOR 4096u
 
 static bool sb_verify_rom(const void *data, size_t len, const void *sig_sector,
-                          const struct rom_trust *keys, const char *tag)
+                          const struct rom_trust *keys, const char *tag, void *scratch)
 {
     uint8_t digest[32] __aligned(4);
     uint8_t verified[32] __aligned(4);
@@ -56,7 +56,8 @@ static bool sb_verify_rom(const void *data, size_t len, const void *sig_sector,
         size_t rem = len;
         while (rem > 0) {
             uint32_t chunk = (rem > 4096u) ? 4096u : (uint32_t)rem;
-            ets_sha_update(&sha, p, chunk, true);
+            if (scratch) memcpy(scratch, p, chunk);
+            ets_sha_update(&sha, scratch ? scratch : p, chunk, true);
             p += chunk;
             rem -= chunk;
         }
@@ -90,16 +91,16 @@ IRAM_ATTR bool sb_verify_with_efuse(const void *data, size_t len, const void *si
     memset(&keys, 0, sizeof(keys));
     if (ets_secure_boot_read_key_digests(&keys) != 0) return false;
     keys.allow_key_revoke = false;
-    return sb_verify_rom(data, len, sig_sector, &keys, "efuse");
+    return sb_verify_rom(data, len, sig_sector, &keys, "efuse", NULL);
 }
 
-IRAM_ATTR bool sb_verify_with_digest(const void *data, size_t len, const void *sig_sector, const uint8_t key_digest[32])
+IRAM_ATTR bool sb_verify_with_digest(const void *data, size_t len, const void *sig_sector, const uint8_t key_digest[32], void *scratch)
 {
     struct rom_trust keys;
     memset(&keys, 0, sizeof(keys));
     keys.digests[0] = key_digest;
     keys.allow_key_revoke = false;
-    return sb_verify_rom(data, len, sig_sector, &keys, "app");
+    return sb_verify_rom(data, len, sig_sector, &keys, "app", scratch);
 }
 
 static bool esp_image_header_ok(const uint8_t *buf, size_t len)

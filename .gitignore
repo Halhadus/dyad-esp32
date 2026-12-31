@@ -15,6 +15,7 @@
 /tests/test_rpc
 /tests/test_vfs
 /tests/test_elf
+/tests/test_elf_arenas
 /tests/test_link
 /tests/test_arb
 /tests/test_subsystems

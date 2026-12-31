@@ -34,12 +34,12 @@ bool user_ptr_valid(const void *ptr, size_t size, bool write)
     if (!p) return false;
     if (p->protected)
         return range_in(addr, size, (uintptr_t)proc_protected_data(p->arena),
-                        APP_DRAM_SIZE + PROC_USER_STACK);
+                        proc_static_size(p) + proc_user_stack_size(p));
     if (p->user_stack) {
         uintptr_t dram = APP_DRAM + (uintptr_t)p->arena * APP_DRAM_SIZE;
-        if (range_in(addr, size, dram, APP_DRAM_SIZE)) return true;
-        if (range_in(addr, size, (uintptr_t)p->user_stack, PROC_USER_STACK)) return true;
-        if (!write && p->image_base && range_in(addr, size, (uintptr_t)p->image_base, APP_IRAM_SIZE))
+        if (range_in(addr, size, dram, proc_static_size(p))) return true;
+        if (range_in(addr, size, (uintptr_t)p->user_stack, proc_user_stack_size(p))) return true;
+        if (!write && p->image_base && range_in(addr, size, (uintptr_t)p->image_base, proc_iram_size(p)))
             return true;
         for (unsigned i = 0; i < PROC_MAPS; i++) {
             if (p->maps[i].base && range_in(addr, size, (uintptr_t)p->maps[i].base, p->maps[i].size))
@@ -82,9 +82,10 @@ static int copy_str_from_user(char *dst, const char *src, size_t max)
 
 static bool protected_buffer(uint32_t addr, size_t size)
 {
-    uintptr_t offset = addr - (uintptr_t)proc_protected_data(proc_current()->arena);
-    return addr && offset < APP_DRAM_SIZE + PROC_USER_STACK &&
-           size <= APP_DRAM_SIZE + PROC_USER_STACK - offset;
+    struct proc *p = proc_current();
+    size_t span = proc_static_size(p) + proc_user_stack_size(p);
+    uintptr_t offset = addr - (uintptr_t)proc_protected_data(p->arena);
+    return addr && offset < span && size <= span - offset;
 }
 
 static int protected_syscall(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3)
@@ -207,7 +208,7 @@ int syscall_dispatch(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3,
         }
         if (!a1 || (ta.cpumask && !(ta.cpumask & ((1u << smp_online_count()) - 1u))) ||
             ta.prio > DYAD_PRIO_MAX) { rc = -EINVAL; break; }
-        if (cur_p->image_base && !range_in(a1, 1, (uintptr_t)cur_p->image_base, APP_IRAM_SIZE)) {
+        if (cur_p->image_base && !range_in(a1, 1, (uintptr_t)cur_p->image_base, proc_iram_size(cur_p))) {
             rc = -EFAULT;
             break;
         }

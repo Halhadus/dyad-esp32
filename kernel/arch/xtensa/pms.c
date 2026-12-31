@@ -110,7 +110,7 @@ extern int efuse_get_chip_rev(uint8_t *major, uint8_t *minor);
 static bool world_ready;
 static bool world_fault;
 static bool world_rev_02;
-static unsigned world_arena;
+static unsigned world_arena, world_slots;
 static const uintptr_t monitor[] = { PMS_BASE + 0xe8u, PMS_BASE + 0x108u, PMS_BASE + 0x1a0u };
 
 static void world_violation_irq(void *arg)
@@ -258,15 +258,15 @@ void arch_world_prepare(struct proc_frame *frame)
     struct proc *p = t->proc;
     if (!world_ready || cpu_id() != 0) proc_exit(p, -EIO);
     unsigned arena = p->arena;
-    if (world_arena != arena) {
+    if (world_arena != arena || world_slots != p->arena_slots) {
         uintptr_t ibase = (uintptr_t)p->image_base;
         uintptr_t dbase = (uintptr_t)proc_protected_data(arena);
         const uint32_t regs[] = { PMS_IRAM_SPLIT0, PMS_IRAM_SPLIT1,
                                   PMS_DRAM_SPLIT0, PMS_DRAM_SPLIT1, PMS_VEC_W1 };
         const uint32_t values[] = {
-            split_register(ibase), split_register(ibase + APP_IRAM_SIZE),
+            split_register(ibase), split_register(ibase + proc_iram_size(p)),
             split_register(dbase + SRAM_I_D_ALIAS),
-            split_register(dbase + PROC_WORLD1_STRIDE + SRAM_I_D_ALIAS), ibase >> 10,
+            split_register(dbase + p->arena_slots * PROC_WORLD1_STRIDE + SRAM_I_D_ALIAS), ibase >> 10,
         };
         for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) REG_WRITE(regs[i], values[i]);
         memw();
@@ -276,6 +276,7 @@ void arch_world_prepare(struct proc_frame *frame)
             proc_exit(p, -EIO);
         }
         world_arena = arena;
+        world_slots = p->arena_slots;
     }
     uint32_t pc = frame->word[16];
     uintptr_t base = (uintptr_t)p->image_base;
@@ -283,7 +284,7 @@ void arch_world_prepare(struct proc_frame *frame)
     uintptr_t resume = base + PROC_WORLD1_RESUME_OFFSET;
     if (!p->world_started) {
         if (pc != base + PROC_WORLD1_PROBE_OFFSET) proc_exit(p, -EFAULT);
-    } else if (pc - code >= APP_IRAM_SIZE - PROC_WORLD1_VECTOR_SIZE &&
+    } else if (pc - code >= proc_iram_size(p) - PROC_WORLD1_VECTOR_SIZE &&
                (pc != resume || !p->world_resume_valid)) {
         proc_exit(p, -EFAULT);
     }

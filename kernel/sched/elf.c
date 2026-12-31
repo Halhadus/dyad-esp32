@@ -28,7 +28,7 @@ struct elf32_phdr {
 #include "app_digests.h"
 extern int sha256_digest(const void *buf, size_t size, uint8_t digest[32]);
 extern bool sb_verify_with_efuse(const void *data, size_t len, const void *sig_sector);
-extern bool sb_verify_with_digest(const void *data, size_t len, const void *sig_sector, const uint8_t key_digest[32]);
+extern bool sb_verify_with_digest(const void *data, size_t len, const void *sig_sector, const uint8_t key_digest[32], void *scratch);
 
 #define APP_CERT_MAGIC 0x43504144u /* "DAPC" */
 #define APP_CERT_VER   1u
@@ -83,11 +83,15 @@ static bool app_verify_signed_elf(const uint8_t *buf, size_t total_len, size_t *
                 klog_err("elf", "app_cert bad header");
             } else if (!sb_verify_with_efuse(cert, APP_SECTOR, cert + APP_SECTOR)) {
                 klog_err("elf", "app_cert sbv2 verify failed");
-            } else if (!sb_verify_with_digest(buf, body_len, buf + body_len, ch.app_key_digest)) {
-                klog_err("elf", "app sbv2 verify failed");
             } else {
-                *elf_len_out = ftr.elf_len;
-                ok = true;
+                /* ROM crypto receives only internal buffers, even for PSRAM ELFs. */
+                memcpy(cert, buf + body_len, APP_SECTOR);
+                if (!sb_verify_with_digest(buf, body_len, cert, ch.app_key_digest, cert + APP_SECTOR))
+                    klog_err("elf", "app sbv2 verify failed");
+                else {
+                    *elf_len_out = ftr.elf_len;
+                    ok = true;
+                }
             }
         }
     }
@@ -95,8 +99,17 @@ static bool app_verify_signed_elf(const uint8_t *buf, size_t total_len, size_t *
     return ok;
 }
 
+#endif
+
+#if !defined(HOST_TEST) || defined(DYAD_ELF_ARENA_TEST)
 static spinlock_t arena_lock = SPINLOCK_INIT;
 static uint32_t app_in_use;
+static uint8_t app_span[APP_ARENAS];
+
+static uint32_t arena_mask(unsigned arena, unsigned slots)
+{
+    return ((1u << slots) - 1u) << arena;
+}
 #endif
 
 static XIP_TEXT int elf_load_profile(const void *data, size_t len, void **entry_out,
@@ -142,7 +155,7 @@ static XIP_TEXT int elf_load_profile(const void *data, size_t len, void **entry_
             executable_entry = true;
     }
     if (hi <= lo || hi - lo > UINT32_MAX - 64u || !executable_entry) return -ENOEXEC;
-#ifndef HOST_TEST
+#if !defined(HOST_TEST) || defined(DYAD_ELF_ARENA_TEST)
     if (eh->e_entry < APP_IRAM || eh->e_entry - APP_IRAM >= APP_ARENAS * APP_IRAM_SIZE) return -ENOEXEC;
     unsigned arena = (eh->e_entry - APP_IRAM) / APP_IRAM_SIZE;
     uint32_t iram = APP_IRAM + arena * APP_IRAM_SIZE;
@@ -153,13 +166,17 @@ static XIP_TEXT int elf_load_profile(const void *data, size_t len, void **entry_
         iram_min += PROC_WORLD1_VECTOR_SIZE;
         dram = (uintptr_t)proc_protected_data(arena);
     }
+    unsigned slots = 1;
     for (int i = 0; i < eh->e_phnum; i++) {
         const struct elf32_phdr *ph = (const struct elf32_phdr *)(bytes + eh->e_phoff + (size_t)i * eh->e_phentsize);
         if (ph->p_type != PT_LOAD || !ph->p_memsz) continue;
         uint32_t base = (ph->p_flags & 1u) ? iram_min : dram;
-        uint32_t cap = (ph->p_flags & 1u) ? APP_IRAM_SIZE - (iram_min - iram) : APP_DRAM_SIZE;
+        uint32_t unit = (ph->p_flags & 1u) ? APP_IRAM_SIZE : APP_DRAM_SIZE;
+        uint32_t cap = (APP_ARENAS - arena) * unit - ((ph->p_flags & 1u) ? iram_min - iram : 0);
         if ((ph->p_flags & 3u) == 3u || ((ph->p_flags & 1u) && (ph->p_vaddr & 3u)) || ph->p_vaddr < base || ph->p_vaddr - base >= cap ||
             ph->p_memsz > cap - (ph->p_vaddr - base)) return -ENOEXEC;
+        uint32_t end = ph->p_vaddr + ph->p_memsz - ((ph->p_flags & 1u) ? iram : dram);
+        slots = MAX(slots, (end + unit - 1u) / unit);
         for (int j = 0; j < i; j++) {
             const struct elf32_phdr *prior = (const struct elf32_phdr *)(bytes + eh->e_phoff + (size_t)j * eh->e_phentsize);
             if (prior->p_type != PT_LOAD || !prior->p_memsz) continue;
@@ -167,16 +184,18 @@ static XIP_TEXT int elf_load_profile(const void *data, size_t len, void **entry_
                 ph->p_vaddr < prior->p_vaddr + prior->p_memsz) return -ENOEXEC;
         }
     }
+    uint32_t mask = arena_mask(arena, slots);
     uint32_t irq = spin_lock_irqsave(&arena_lock);
-    if (app_in_use & BIT(arena)) {
+    if (app_in_use & mask) {
         spin_unlock_irqrestore(&arena_lock, irq);
         return -EBUSY;
     }
-    app_in_use |= BIT(arena);
+    app_in_use |= mask;
+    app_span[arena] = slots;
     spin_unlock_irqrestore(&arena_lock, irq);
     volatile uint32_t *text = (volatile uint32_t *)(uintptr_t)iram;
-    for (size_t i = 0; i < APP_IRAM_SIZE / 4; i++) text[i] = 0;
-    memset((void *)(uintptr_t)dram, 0, APP_DRAM_SIZE);
+    for (size_t i = 0; i < slots * APP_IRAM_SIZE / 4; i++) text[i] = 0;
+    memset((void *)(uintptr_t)dram, 0, slots * APP_DRAM_SIZE);
     for (int i = 0; i < eh->e_phnum; i++) {
         const struct elf32_phdr *ph = (const struct elf32_phdr *)(bytes + eh->e_phoff + (size_t)i * eh->e_phentsize);
         if (ph->p_type != PT_LOAD || !ph->p_filesz) continue;
@@ -194,10 +213,12 @@ static XIP_TEXT int elf_load_profile(const void *data, size_t len, void **entry_
     }
     if (protected) arch_world_vectors(arena);
     memw();
+#ifndef HOST_TEST
     __asm__ volatile("isync" ::: "memory");
+#endif
     *entry_out = (void *)(uintptr_t)eh->e_entry;
     *base_out = (void *)(uintptr_t)iram;
-    *size_out = APP_IRAM_SIZE + APP_DRAM_SIZE;
+    *size_out = slots * (APP_IRAM_SIZE + APP_DRAM_SIZE);
     return 0;
 #else
     size_t span = ALIGN_UP(hi - lo, 64);
@@ -229,32 +250,33 @@ int elf_load_memory(const void *data, size_t len, void **entry_out,
 
 void elf_release(void *base)
 {
-#ifdef HOST_TEST
+#if defined(HOST_TEST) && !defined(DYAD_ELF_ARENA_TEST)
     kfree(base);
 #else
     uintptr_t addr = (uintptr_t)base;
     if (addr >= APP_IRAM && addr - APP_IRAM < APP_ARENAS * APP_IRAM_SIZE && (addr - APP_IRAM) % APP_IRAM_SIZE == 0) {
         unsigned arena = (addr - APP_IRAM) / APP_IRAM_SIZE;
-        volatile uint32_t *text = (volatile uint32_t *)(uintptr_t)addr;
-        for (size_t i = 0; i < APP_IRAM_SIZE / 4; i++) text[i] = 0;
-        memset((void *)(uintptr_t)(APP_DRAM + arena * APP_DRAM_SIZE), 0, APP_DRAM_SIZE);
-        void *pd = proc_protected_data(arena);
-        if (pd) memset(pd, 0, APP_DRAM_SIZE);
-        void *us = proc_stack_for_arena(arena);
-        if (us) memset(us, 0, PROC_USER_STACK);
         uint32_t irq = spin_lock_irqsave(&arena_lock);
-        app_in_use &= ~BIT(arena);
+        unsigned slots = app_span[arena];
+        app_span[arena] = 0;
+        spin_unlock_irqrestore(&arena_lock, irq);
+        if (!slots) return;
+        volatile uint32_t *text = (volatile uint32_t *)(uintptr_t)addr;
+        for (size_t i = 0; i < slots * APP_IRAM_SIZE / 4; i++) text[i] = 0;
+        memset((void *)(uintptr_t)(APP_DRAM + arena * APP_DRAM_SIZE), 0, slots * APP_DRAM_SIZE);
+        memset(proc_protected_data(arena), 0, slots * PROC_WORLD1_STRIDE);
+        irq = spin_lock_irqsave(&arena_lock);
+        app_in_use &= ~arena_mask(arena, slots);
         spin_unlock_irqrestore(&arena_lock, irq);
     }
 #endif
 }
 
-#ifndef HOST_TEST
-extern char _user_stack_base[];
-
-void *proc_stack_for_arena(unsigned arena)
+#if !defined(HOST_TEST) || defined(DYAD_ELF_ARENA_TEST)
+void *proc_stack_for_arena(unsigned arena, unsigned slots)
 {
-    return arena < APP_ARENAS ? _user_stack_base + arena * PROC_WORLD1_STRIDE + APP_DRAM_SIZE : NULL;
+    return arena < APP_ARENAS && slots && slots <= APP_ARENAS - arena ?
+           (uint8_t *)proc_protected_data(arena) + slots * APP_DRAM_SIZE : NULL;
 }
 
 void *proc_protected_data(unsigned arena)
@@ -262,10 +284,13 @@ void *proc_protected_data(unsigned arena)
     return arena < APP_ARENAS ? _protected_data + arena * PROC_WORLD1_STRIDE : NULL;
 }
 
+#endif
+
+#ifndef HOST_TEST
 static void user_enter(struct proc *p) __noreturn;
 static void user_enter(struct proc *p)
 {
-    uint8_t *top = (uint8_t *)p->user_stack + PROC_USER_STACK;
+    uint8_t *top = (uint8_t *)p->user_stack + proc_user_stack_size(p);
     size_t str_bytes = (p->argv_buf && p->argv_len) ? p->argv_len : sizeof(p->name);
     char *str_dst = (char *)top - ALIGN_UP(str_bytes, 16u);
     uint32_t *argv = (uint32_t *)ALIGN_DOWN((uintptr_t)str_dst - 40u, 16u);
@@ -364,14 +389,30 @@ static XIP_TEXT int spawn_image(const char *path, char *const argv[], const stru
         vfs_close(fd);
         return -EIO;
     }
-    uint8_t *buf = kmalloc((size_t)st.st_size, MEM_KERNEL);
+    /* Large images need not consume the internal heap used by kernel stacks. */
+    uint8_t *buf = st.st_size > APP_IRAM_SIZE ? kmalloc((size_t)st.st_size, MEM_PSRAM | MEM_KERNEL) : NULL;
+    bool external = buf != NULL;
+    if (!buf) buf = kmalloc((size_t)st.st_size, MEM_INTERNAL | MEM_KERNEL);
+    if (!buf) {
+        buf = kmalloc((size_t)st.st_size, MEM_PSRAM | MEM_KERNEL);
+        external = buf != NULL;
+    }
     if (!buf) { vfs_close(fd); return -ENOMEM; }
+    /* Flash and block drivers may use ROM or DMA that require internal DRAM. */
+    uint8_t *scratch = external ? kmalloc(4096u, MEM_INTERNAL | MEM_KERNEL) : NULL;
+    if (external && !scratch) { vfs_close(fd); kfree(buf); return -ENOMEM; }
     size_t got_total = 0;
     while (got_total < (size_t)st.st_size) {
-        ssize_t n = vfs_read(fd, buf + got_total, (size_t)st.st_size - got_total);
-        if (n <= 0) { vfs_close(fd); kfree(buf); return -EIO; }
+        size_t count = (size_t)st.st_size - got_total;
+        if (scratch) count = MIN(count, 4096u);
+        ssize_t n = vfs_read(fd, scratch ? scratch : buf + got_total, count);
+        if (n <= 0 || (size_t)n > count) {
+            vfs_close(fd); kfree(scratch); kfree(buf); return -EIO;
+        }
+        if (scratch) memcpy(buf + got_total, scratch, (size_t)n);
         got_total += (size_t)n;
     }
+    kfree(scratch);
     vfs_close(fd);
     ssize_t n = (ssize_t)got_total;
 
@@ -431,10 +472,10 @@ static XIP_TEXT int spawn_image(const char *path, char *const argv[], const stru
 #ifndef HOST_TEST
     p->protected = protected;
     p->arena = ((uintptr_t)base - APP_IRAM) / APP_IRAM_SIZE;
+    p->arena_slots = sz / (APP_IRAM_SIZE + APP_DRAM_SIZE);
     if (protected || snapshot) {
-        unsigned arena = ((uintptr_t)base - APP_IRAM) / APP_IRAM_SIZE;
-        p->user_stack = proc_stack_for_arena(arena);
-        memset(p->user_stack, 0, PROC_USER_STACK);
+        p->user_stack = proc_stack_for_arena(p->arena, p->arena_slots);
+        memset(p->user_stack, 0, proc_user_stack_size(p));
     }
 #endif
 

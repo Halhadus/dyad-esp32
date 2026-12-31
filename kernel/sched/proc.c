@@ -235,6 +235,7 @@ static XIP_TEXT void proc_finish_exit(struct proc *p)
     irq = spin_lock_irqsave(&proc_lock);
     p->image_base = NULL;
     p->image_size = 0;
+    p->arena_slots = 0;
     p->brk_base = NULL;
     p->user_stack = NULL;
     p->state = PROC_ZOMBIE;

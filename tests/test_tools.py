@@ -140,12 +140,43 @@ def test_download():
             assert dyadctl.download_file(None, "/tmp/file", path) == 0 and path.read_bytes() == b""
     print("[PASS] download handles binary data, EOF, read failure and close failure")
 
+def test_app_link_profiles():
+    import subprocess
+    from tempfile import TemporaryDirectory
+    root = Path(__file__).resolve().parents[1]
+    with TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        obj = tmp / "app.o"
+        subprocess.run(["as", "-o", str(obj)], input=b'.section .entry.text,"ax"\n.global _start\n_start: nop\n', check=True)
+        for world in (0, 1):
+            for arena in range(4):
+                for slots in range(1, 5 - arena):
+                    elf = tmp / "app.elf"
+                    subprocess.run(["ld", f"--defsym=app_arena={arena}", f"--defsym=app_world1={world}",
+                                    f"--defsym=app_slots={slots}", "-T", str(root / "sdk/app.ld"),
+                                    "-o", str(elf), str(obj)], check=True)
+                    data = elf.read_bytes()
+                    assert data[:6] == b"\x7fELF\x02\x01"
+                    entry, phoff = struct.unpack_from("<QQ", data, 24)
+                    entsize, num = struct.unpack_from("<HH", data, 54)
+                    ph = [struct.unpack_from("<IIQQQQQQ", data, phoff + i * entsize) for i in range(num)]
+                    rx = next(p for p in ph if p[0] == 1 and p[1] == 5)
+                    rw = next(p for p in ph if p[0] == 1 and p[1] == 6)
+                    assert entry == rx[3] == 0x40390000 + arena * 0x4000 + world * 0x400
+                    assert rw[3] == (0x3fcd8000 + arena * 0x2000 if world else 0x3fce0000 + arena * 0x1000)
+                    assert rw[5] == 0 and rw[6] == (slots * 0x1000 if slots > 1 else 0)
+        result = subprocess.run(["ld", "--defsym=app_arena=3", "--defsym=app_slots=2",
+                                 "-T", str(root / "sdk/app.ld"), "-o", str(tmp / "bad.elf"), str(obj)],
+                                capture_output=True)
+        assert result.returncode and b"invalid app arena span" in result.stderr
+    print("[PASS] SDK linker: all 20 valid arena profiles and invalid span rejection")
+
 def test_elfs():
     apps = Path(__file__).resolve().parent.parent / "build" / "apps"
     for name in ("hello.elf", "led_demo.elf", "rng_demo.elf", "sensors_pm_demo.elf",
                  "timers_pwm_demo.elf", "comm_demo.elf", "fs_demo.elf", "dsp_demo.elf",
                  "region_probe.elf", "smp_bench.elf", "crypto_test.elf",
-                 "crypto_ext.elf", "hw_probe.elf", "uio_led.elf"):
+                 "crypto_ext.elf", "hw_probe.elf", "uio_led.elf", "arena-large.elf", "protected-large.elf"):
         p = apps / name
         if not p.exists():
             print(f"[SKIP] {name}: target build not present")
@@ -264,5 +295,6 @@ if __name__ == "__main__":
     test_download()
     test_dyadctl_source()
     test_secure_image_keys()
+    test_app_link_profiles()
     test_elfs()
     print("=== ALL PYTHON TESTS PASSED ===")

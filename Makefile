@@ -24,7 +24,7 @@ distclean: clean
 
 HOST_CC ?= cc
 .PHONY: rootfs
-ROOT_APPS := $(addprefix build/apps/,hello.elf led_demo.elf rng_demo.elf sensors_pm_demo.elf timers_pwm_demo.elf comm_demo.elf fs_demo.elf dsp_demo.elf region_probe.elf smp_bench.elf dyad_bench.elf dyad_bench_hw.elf crypto_test.elf crypto_ext.elf hw_probe.elf uio_led.elf checkpoint_probe.elf protected-hello.elf preempt-a.elf preempt-b.elf)
+ROOT_APPS := $(addprefix build/apps/,hello.elf led_demo.elf rng_demo.elf sensors_pm_demo.elf timers_pwm_demo.elf comm_demo.elf fs_demo.elf dsp_demo.elf region_probe.elf smp_bench.elf dyad_bench.elf dyad_bench_hw.elf crypto_test.elf crypto_ext.elf hw_probe.elf uio_led.elf checkpoint_probe.elf protected-hello.elf arena-large.elf protected-large.elf preempt-a.elf preempt-b.elf)
 EXTRA_APPS ?=
 .PHONY: app-digests
 app-digests: sdk

@@ -239,7 +239,7 @@ void trap_handler_c(uint32_t *frame, uint32_t cause, uint32_t vaddr)
         bool cause_ok = cause == 1 || cause == 4 || cause == 32 || cause == 35;
         uintptr_t base = (uintptr_t)p->image_base;
         if (!arch_world_trap() || arch_world_fault() ||
-            frame[1] - (uintptr_t)p->user_stack > PROC_USER_STACK || !cause_ok)
+            frame[1] - (uintptr_t)p->user_stack > proc_user_stack_size(p) || !cause_ok)
             proc_exit(p, -EFAULT);
         if (!p->world_started) {
             /* Only kernel-written instructions execute before WCL confirms World 1. */
@@ -251,7 +251,7 @@ void trap_handler_c(uint32_t *frame, uint32_t cause, uint32_t vaddr)
                 return;
             }
             if (cause != 4) proc_exit(p, -EFAULT);
-        } else if (frame[16] - (base + PROC_WORLD1_VECTOR_SIZE) >= APP_IRAM_SIZE - PROC_WORLD1_VECTOR_SIZE) {
+        } else if (frame[16] - (base + PROC_WORLD1_VECTOR_SIZE) >= proc_iram_size(p) - PROC_WORLD1_VECTOR_SIZE) {
             /* A pending IRQ may arrive before the generated resume jump executes. */
             if (cause != 4 || !p->world_resume_valid || frame[16] != base + PROC_WORLD1_RESUME_OFFSET)
                 proc_exit(p, -EFAULT);
@@ -270,11 +270,11 @@ void trap_handler_c(uint32_t *frame, uint32_t cause, uint32_t vaddr)
         }
         struct thread *t = current_thread();
         if (t && t->proc && t->proc->image_base &&
-            frame[16] - (uintptr_t)t->proc->image_base < APP_IRAM_SIZE)
+            frame[16] - (uintptr_t)t->proc->image_base < proc_iram_size(t->proc))
             proc_check_exit(t->proc);
         if ((tick || ipi) && t && (sched_should_preempt() ||
             (tick && sched_preemptible() && t->proc && t->proc->image_base &&
-             frame[16] - (uintptr_t)t->proc->image_base < APP_IRAM_SIZE)))
+             frame[16] - (uintptr_t)t->proc->image_base < proc_iram_size(t->proc))))
             sched_resched();
         return;
     }

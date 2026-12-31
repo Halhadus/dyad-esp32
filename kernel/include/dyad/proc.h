@@ -77,6 +77,7 @@ struct proc {
     bool world_started;
     bool world_resume_valid;
     uint8_t arena;
+    uint8_t arena_slots;
     size_t image_size;
     bool brk_allocating;
     void *brk_base;
@@ -88,6 +89,10 @@ struct proc {
     struct wait_queue wait_wq;
     spinlock_t lock;
 };
+
+static inline size_t proc_iram_size(const struct proc *p) { return p->arena_slots * APP_IRAM_SIZE; }
+static inline size_t proc_static_size(const struct proc *p) { return p->arena_slots * APP_DRAM_SIZE; }
+static inline size_t proc_user_stack_size(const struct proc *p) { return p->arena_slots * PROC_USER_STACK; }
 
 extern bool proc_suspend_active;
 
@@ -144,7 +149,7 @@ bool arch_world_fault(void);
 void arch_world_prepare(struct proc_frame *frame);
 void arch_world_vectors(unsigned arena);
 void *proc_protected_data(unsigned arena);
-void *proc_stack_for_arena(unsigned arena);
+void *proc_stack_for_arena(unsigned arena, unsigned slots);
 void arch_resume_user(struct proc_frame *frame) __noreturn;
 
 int  syscall_dispatch(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3,

@@ -141,6 +141,10 @@ def main():
             assert received.getvalue() == app
             print("[PASS] host upload and download preserve every ELF byte")
             run_app(wire, b"/bin/uploaded.elf", 2)
+            run_app(wire, b"/bin/arena-large.elf", 0)
+            run_app(wire, b"/bin/arena-large.elf", 0)
+            run_app(wire, b"/bin/hello.elf", 2)
+            print("[PASS] four-slot app executes beyond first IRAM slot, uses large data/stack and releases arenas")
             if args.secure:
                 unlisted = (root / "build/apps/hello.elf").read_bytes() + b"unlisted"
                 dyadctl.upload(wire, io.BytesIO(unlisted), "/bin/unlisted.elf")

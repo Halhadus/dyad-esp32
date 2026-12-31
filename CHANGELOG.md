@@ -3,6 +3,13 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [0.9.012] - 2026-12-31
+
+- Allow ELF applications to reserve one to four consecutive SRAM arenas with the SDK `APP_SLOTS` option, up to 64 KiB IRAM and 16 KiB static DRAM; protected apps reserve 1 KiB for vectors and gain up to 16 KiB user stack.
+- Validate and reserve the entire ELF span atomically, clear it before reuse, and apply the actual span to World 1 permission, trap, syscall and thread-entry checks.
+- Prefer PSRAM for staging large ELF files with internal I/O and ROM verification buffers; retain the physical kernel memory layout and default one-arena ABI.
+- Add arena loader and linker boundary tests, plus normal and protected large-application probes.
+
 ## [0.9.011] - 2026-12-31
 
 - Pin the outer LittleFS transaction to CPU0, serialize quota checks with writes and metadata changes, and skip unchanged owner-map persistence.
