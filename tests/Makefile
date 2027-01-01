@@ -3,7 +3,7 @@ CFLAGS := -O2 -fno-builtin -DHOST_TEST -Wall -Wextra -Wno-unused-parameter -I../
 
 MODULE_TESTS := test_hw_obj test_core_subsystems test_hw_periph test_hw_media test_ext4 test_hw_coreext test_hw_abi9
 .PHONY: all run clean
-all: $(MODULE_TESTS) test_kernel_subsystems test_vfs test_elf test_elf_arenas test_elf_pie test_subsystems test_console_uio test_coproc_lazy test_coproc_eager test_platform_ext test_cap_ext test_comm_mmio test_timer_dma_mmio test_lcd_mmio test_spi_mmio test_fat32_read test_lfs_port test_sync
+all: $(MODULE_TESTS) test_kernel_subsystems test_vfs test_elf test_elf_arenas test_elf_pie test_subsystems test_console_uio test_coproc_lazy test_coproc_eager test_platform_ext test_cap_ext test_comm_mmio test_timer_dma_mmio test_lcd_mmio test_spi_mmio test_fat32_read test_lfs_port test_usb_cdc_mmio test_sync
 
 test_hw_obj: test_hw_obj.c ../kernel/core/hw_obj.c
 test_core_subsystems: test_core_subsystems.c ../kernel/core/rt_sync.c ../kernel/core/hw_bus.c ../kernel/core/hw_sec.c ../kernel/core/hw_ctl.c
@@ -68,6 +68,9 @@ test_timer_dma_mmio: test_timer_dma_mmio.c ../kernel/drivers/gptimer.c ../kernel
 test_lcd_mmio: test_lcd_mmio.c ../kernel/drivers/lcd_cam.c ../kernel/arch/xtensa/regs.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $<
 
+test_usb_cdc_mmio: test_usb_cdc_mmio.c ../kernel/drivers/usb_cdc.c ../kernel/arch/xtensa/regs.h
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $<
+
 test_lfs_port: test_lfs_port.c ../kernel/fs/lfs_port.c ../kernel/fs/littlefs/lfs.c ../kernel/fs/littlefs/lfs_util.c
 	$(CC) $(CFLAGS) -DLFS_THREADSAFE -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR -DLFS_NO_MALLOC -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter-out ../kernel/fs/lfs_port.c,$^)
 
@@ -94,6 +97,7 @@ run: all
 	./test_spi_mmio
 	./test_fat32_read
 	./test_lfs_port
+	./test_usb_cdc_mmio
 	./test_sync
 	./test_coproc_lazy
 	./test_coproc_eager
@@ -101,4 +105,4 @@ run: all
 	python3 test_tools.py
 
 clean:
-	rm -f $(MODULE_TESTS) test_kernel_subsystems test_platform_ext test_cap_ext test_vfs test_elf test_elf_arenas test_elf_pie test_subsystems test_console_uio test_coproc_lazy test_coproc_eager test_comm_mmio test_timer_dma_mmio test_lcd_mmio test_spi_mmio test_fat32_read test_lfs_port test_sync
+	rm -f $(MODULE_TESTS) test_kernel_subsystems test_platform_ext test_cap_ext test_vfs test_elf test_elf_arenas test_elf_pie test_subsystems test_console_uio test_coproc_lazy test_coproc_eager test_comm_mmio test_timer_dma_mmio test_lcd_mmio test_spi_mmio test_fat32_read test_lfs_port test_usb_cdc_mmio test_sync

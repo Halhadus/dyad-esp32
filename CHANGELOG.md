@@ -3,6 +3,14 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [1.0.002] - 2027-01-01
+
+- Buffer USB Serial/JTAG receive packets in an interrupt-driven ring with hardware backpressure; limit CDC transmit critical sections to individual packets and coordinate PHY and UIO ownership.
+- Batch shell input echo, stop parsing on device ownership changes and reject truncated command lines.
+- Keep the full two-pattern PSRAM boot memory test with explicit cache ordering rather than per-word volatile barriers.
+- Count unique LittleFS allocated blocks and cache the result until filesystem allocation state changes; store file ownership in native LittleFS attributes instead of a bounded path-hash sidecar; reject destructive rename/unlink of open entries and concurrent writers to prevent lost updates.
+- Publish host uploads with exclusive temporary files and atomic rename; retain the destination after failed writes and add a host filesystem usage command.
+
 ## [1.0.001] - 2027-01-01
 
 - Prefer SRAM for smaller PIE code and data when internal memory watermarks permit; retain PSRAM for larger images and fall back according to actual allocation availability.

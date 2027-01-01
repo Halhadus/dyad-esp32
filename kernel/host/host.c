@@ -214,6 +214,24 @@ static void handle_cmd(uint8_t cmd, const uint8_t *p, uint16_t len)
         send_resp(cmd, r < 0, &r, sizeof(r));
         break;
     }
+    case HC_FS_RENAME: {
+        char oldp[96], newp[96];
+        size_t split = strnlen((const char *)p, len);
+        int32_t r = -EINVAL;
+        if (split < len && decode_path(oldp, p, split) &&
+            decode_path(newp, p + split + 1u, len - split - 1u))
+            r = vfs_rename(oldp, newp);
+        send_resp(cmd, r < 0, &r, sizeof(r));
+        break;
+    }
+    case HC_FS_STATFS: {
+        char path[96];
+        struct dyad_statfs st;
+        int32_t r = decode_path(path, p, len) ? vfs_statfs(path, &st) : -EINVAL;
+        if (r < 0) send_resp(cmd, true, &r, sizeof(r));
+        else send_resp(cmd, false, &st, sizeof(st));
+        break;
+    }
     case HC_POWER_CTL: {
         if (len != 8) { send_resp(cmd, true, NULL, 0); break; }
         int32_t op; uint32_t arg;
@@ -290,6 +308,7 @@ static void poll_channel(bool uart)
             if (!pos && c != HOST_MAGIC0) {
                 bin_active[idx] = false;
                 shell_input_byte(uart, c);
+                if (uart ? uart0_is_app_owned() : usb_cdc_is_app_owned()) break;
                 continue;
             }
             if (pos == 1 && c != HOST_MAGIC1) {
@@ -311,13 +330,16 @@ static void poll_channel(bool uart)
         if (pos != 8u + len) continue;
         uint16_t crc = buf[6 + len] | ((uint16_t)buf[7 + len] << 8);
         if (buf[3] == 0 && crc16_ccitt(0, buf, 6 + len) == crc) {
+            shell_flush_input(uart);
             bin_active[idx] = true;
             bin_last_us[idx] = ktime_get_us();
             reply_uart = uart;
             handle_cmd(buf[2], buf + 6, len);
         }
         pos = 0;
+        if (uart ? uart0_is_app_owned() : usb_cdc_is_app_owned()) break;
     }
+    shell_flush_input(uart);
     if (pos && received) byte_last_us[idx] = ktime_get_us();
     positions[uart] = pos;
 }

@@ -33,7 +33,8 @@ extern void wdt_disable_rwdt(void);
 #define SH_ARGS_MAX 12
 
 static char sh_line[2][SH_LINE_MAX];
-static size_t sh_len[2];
+static size_t sh_len[2], sh_echo_pos[2];
+static bool sh_overflow[2];
 static bool sh_last_cr[2];
 static bool sh_uart;
 static char sh_io_buf[512];
@@ -1120,8 +1121,19 @@ static void shell_exec_line(char *line)
 void shell_init(void)
 {
     memset(sh_line, 0, sizeof(sh_line));
-    sh_len[0] = sh_len[1] = 0;
+    sh_len[0] = sh_len[1] = sh_echo_pos[0] = sh_echo_pos[1] = 0;
+    sh_overflow[0] = sh_overflow[1] = false;
     sh_last_cr[0] = sh_last_cr[1] = false;
+}
+
+void shell_flush_input(bool uart)
+{
+    int idx = uart ? 1 : 0;
+    sh_uart = uart;
+    if (sh_echo_pos[idx] < sh_len[idx]) {
+        sh_write(sh_line[idx] + sh_echo_pos[idx], sh_len[idx] - sh_echo_pos[idx]);
+        sh_echo_pos[idx] = sh_len[idx];
+    }
 }
 
 void shell_input_byte(bool uart, int ch)
@@ -1131,20 +1143,28 @@ void shell_input_byte(bool uart, int ch)
     if (ch == '\n' && sh_last_cr[idx]) { sh_last_cr[idx] = false; return; }
     sh_last_cr[idx] = (ch == '\r');
     if (ch == '\r' || ch == '\n') {
+        shell_flush_input(uart);
         sh_puts("\n");
         sh_line[idx][sh_len[idx]] = '\0';
-        sh_len[idx] = 0;
-        shell_exec_line(sh_line[idx]);
+        sh_len[idx] = sh_echo_pos[idx] = 0;
+        if (sh_overflow[idx]) sh_puts("command line too long\n");
+        else shell_exec_line(sh_line[idx]);
+        sh_overflow[idx] = false;
         sh_prompt();
     } else if (ch == 0x03) {
-        sh_len[idx] = 0;
+        shell_flush_input(uart);
+        sh_len[idx] = sh_echo_pos[idx] = 0;
+        sh_overflow[idx] = false;
         sh_puts("^C\n");
         sh_prompt();
     } else if (ch == '\b' || ch == 0x7f) {
-        if (sh_len[idx]) { sh_len[idx]--; sh_puts("\b \b"); }
-    } else if (ch >= 0x20 && ch <= 0x7e && sh_len[idx] < SH_LINE_MAX - 1) {
-        char c = (char)ch;
-        sh_line[idx][sh_len[idx]++] = c;
-        sh_write(&c, 1);
+        if (!sh_overflow[idx] && sh_len[idx]) {
+            shell_flush_input(uart);
+            sh_echo_pos[idx] = --sh_len[idx];
+            sh_puts("\b \b");
+        }
+    } else if (ch >= 0x20 && ch <= 0x7e && !sh_overflow[idx]) {
+        if (sh_len[idx] < SH_LINE_MAX - 1) sh_line[idx][sh_len[idx]++] = (char)ch;
+        else { sh_overflow[idx] = true; shell_flush_input(uart); sh_puts("\a"); }
     }
 }

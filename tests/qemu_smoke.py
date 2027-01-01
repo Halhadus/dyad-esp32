@@ -199,6 +199,29 @@ def main():
                 out = io.BytesIO()
                 assert dyadctl.download(wire, path, out) == n and out.getvalue() == data
                 dyadctl.xfer(wire, dyadctl.HC_FS_UNLINK, path.encode())
+            path = "/tmp/atomic"
+            assert dyadctl.upload(wire, io.BytesIO(b"old"), path) == 3
+            class Interrupted:
+                count = 0
+                def read(self, size):
+                    self.count += 1
+                    if self.count == 1: return bytes(size)
+                    raise IOError("injected upload failure")
+            try:
+                dyadctl.upload(wire, Interrupted(), path)
+            except IOError as error:
+                assert str(error) == "injected upload failure"
+            else:
+                raise AssertionError("interrupted upload succeeded")
+            target = io.BytesIO()
+            assert dyadctl.download(wire, path, target) == 3 and target.getvalue() == b"old"
+            assert dyadctl.upload(wire, io.BytesIO(b"new data"), path) == 8
+            target = io.BytesIO()
+            assert dyadctl.download(wire, path, target) == 8 and target.getvalue() == b"new data"
+            s1 = dyadctl.xfer(wire, dyadctl.HC_FS_STATFS, b"/")[2]
+            assert s1 == dyadctl.xfer(wire, dyadctl.HC_FS_STATFS, b"/")[2]
+            dyadctl.xfer(wire, dyadctl.HC_FS_UNLINK, path.encode())
+            print("[PASS] atomic upload rollback, replacement and cached filesystem usage")
             assert dyadctl.xfer(wire, dyadctl.HC_MEMINFO)[2] == before
             print("[PASS] 12 host transfer boundaries preserve bytes and release heap")
             run_app(wire, b"/bin/uploaded.elf", 2)

@@ -27,6 +27,7 @@
 /tests/test_spi_mmio
 /tests/test_fat32_read
 /tests/test_lfs_port
+/tests/test_usb_cdc_mmio
 /tests/test_sync
 /tests/test_coproc_lazy
 /tests/test_coproc_eager

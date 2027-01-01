@@ -13,7 +13,7 @@
 #include "../arch/xtensa/regs.h"
 
 extern void uart0_uio_claim(bool claimed);
-extern void usb_cdc_uio_claim(bool claimed);
+extern int usb_cdc_uio_claim(bool claimed);
 
 #define UIO_F_UART0     BIT(0)
 #define UIO_F_USB_SJTAG BIT(1)
@@ -41,7 +41,7 @@ struct uio_rt {
 
 static struct uio_entry uio_table[] = {
     { "uio/uart0",     DR_UART0_BASE,     0x1000, 27, 0,               UIO_F_UART0,     NULL },
-    { "uio/usb_sjtag", DR_USB_SJTAG_BASE, 0x1000, 96, 0,               UIO_F_USB_SJTAG, NULL },
+    { "uio/usb_sjtag", DR_USB_SJTAG_BASE, 0x1000, ETS_USB_SJTAG_SOURCE, 0,               UIO_F_USB_SJTAG, NULL },
     { "uio/rmt",       DR_RMT_BASE,       0x1000, 40, DYAD_PM_RMT,     UIO_F_PM,        NULL },
     { "uio/i2s0",      DR_I2S0_BASE,      0x1000, 25, DYAD_PM_I2S0,    UIO_F_PM,        NULL },
     { "uio/i2s1",      DR_I2S1_BASE,      0x1000, 26, DYAD_PM_I2S1,    UIO_F_PM,        NULL },
@@ -164,11 +164,12 @@ static XIP_TEXT void uio_release_hw(struct uio_entry *e)
         if (rt->udrv.registered) (void)udrv_unregister(&rt->udrv);
         if (uio_has_irq(e) && rt->irq_attached)
             irq_set_source_mask(0, e->irq_src, false);
+        if (e->flags & UIO_F_USB_SJTAG) rt->irq_attached = 0;
         __atomic_store_n(&rt->irq_enabled, 0u, __ATOMIC_RELEASE);
         wq_wake_all(&rt->wq);
     }
     if (e->flags & UIO_F_UART0) uart0_uio_claim(false);
-    if (e->flags & UIO_F_USB_SJTAG) usb_cdc_uio_claim(false);
+    if (e->flags & UIO_F_USB_SJTAG) (void)usb_cdc_uio_claim(false);
     if (e->flags & UIO_F_PM) pm_runtime_put(e->pm_unit);
 }
 
@@ -241,7 +242,10 @@ static XIP_TEXT int uio_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
                 }
             }
             if (e->flags & UIO_F_UART0) uart0_uio_claim(true);
-            if (e->flags & UIO_F_USB_SJTAG) usb_cdc_uio_claim(true);
+            if (e->flags & UIO_F_USB_SJTAG) {
+                int cr = usb_cdc_uio_claim(true);
+                if (cr < 0) { spin_unlock_irqrestore(&uio_lock, irq); return cr; }
+            }
             int idx = uio_index_of(e);
             if (idx >= 0 && g_uio_rt[idx])
                 g_uio_rt[idx]->irq_seen = __atomic_load_n(&g_uio_rt[idx]->irq_count, __ATOMIC_ACQUIRE);
@@ -277,7 +281,8 @@ static XIP_TEXT int uio_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
         uint32_t irq = spin_lock_irqsave(&uio_lock);
         if (e->owner != f) { spin_unlock_irqrestore(&uio_lock, irq); return -EPERM; }
         if ((en & 1u) && !rt->irq_attached) {
-            int ar = irq_attach_ex(0, e->irq_src, CPU_INT_PERIPH_HI, e->name, uio_isr, NULL, e);
+            int line = (e->flags & UIO_F_USB_SJTAG) ? CPU_INT_USB : CPU_INT_PERIPH_HI;
+            int ar = irq_attach_ex(0, e->irq_src, line, e->name, uio_isr, NULL, e);
             if (ar < 0) {
                 spin_unlock_irqrestore(&uio_lock, irq);
                 return ar;

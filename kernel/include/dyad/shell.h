@@ -6,5 +6,6 @@
 
 void shell_init(void);
 void shell_input_byte(bool uart, int ch);
+void shell_flush_input(bool uart);
 
 #endif

@@ -33,6 +33,7 @@ enum host_cmd {
     HC_FS_UNLINK   = 0x15,
     HC_FS_MKDIR    = 0x16,
     HC_FS_STATFS   = 0x17,
+    HC_FS_RENAME   = 0x18, /* Request: old path, NUL, new path. */
     HC_EXEC        = 0x20,
     HC_WAITPID     = 0x21,
     HC_KILL        = 0x22,

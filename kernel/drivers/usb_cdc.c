@@ -5,6 +5,7 @@
 #include <dyad/sync.h>
 #include <dyad/time.h>
 #include <dyad/power.h>
+#include <dyad/irq.h>
 #include <uapi/dyad/ioctl.h>
 #include "../arch/xtensa/regs.h"
 #include "usb/otg.h"
@@ -15,7 +16,15 @@ static ktime_t last_sof_us;
 static bool sof_seen;
 static uint32_t tty_open_refs;
 static bool tty_raw;
-static bool usb_uio_claimed;
+static bool usb_uio_claimed, usb_tx_busy, usb_tx_cancelled, usb_irq_ready;
+static bool usb_cdc_enabled = true, usb_driver_ready;
+#define USB_RX_RING_SIZE 2048u
+#define USB_RX_RING_MASK (USB_RX_RING_SIZE - 1u)
+#define USB_PACKET_SIZE 64u
+STATIC_ASSERT((USB_RX_RING_SIZE & USB_RX_RING_MASK) == 0 && USB_RX_RING_SIZE >= HOST_FRAME_MAX,
+              "USB RX ring must fit a host frame");
+static uint8_t usb_rx_ring[USB_RX_RING_SIZE];
+static uint32_t usb_rx_head, usb_rx_tail;
 
 static struct dyad_usb_state usb_st = {
     .mode = DYAD_USB_MODE_CDC,
@@ -71,11 +80,85 @@ bool usb_cdc_is_raw(void)
     return tty_raw;
 }
 
-void usb_cdc_uio_claim(bool claimed)
+/* The FIFO must not be drained when the software ring is full: USB then
+ * backpressures the host rather than discarding input. Lock held by caller. */
+static void usb_rx_fill_locked(void)
+{
+    unsigned space = USB_RX_RING_SIZE - (usb_rx_head - usb_rx_tail);
+    unsigned n = MIN(space, USB_PACKET_SIZE), got = 0;
+    while (got < n && (REG_READ(USB_SJTAG_EP1_CONF_REG) & USB_SJTAG_RX_AVAIL)) {
+        usb_rx_ring[usb_rx_head++ & USB_RX_RING_MASK] = (uint8_t)REG_READ(USB_SJTAG_EP1_REG);
+        got++;
+    }
+    if (got) {
+        usb_st.host_connected = 1;
+        usb_st.vbus_present = 1;
+        usb_st.rx_bytes += got;
+    }
+    if (usb_irq_ready) {
+        if (usb_rx_head - usb_rx_tail <= USB_RX_RING_SIZE - USB_PACKET_SIZE)
+            REG_SET_BIT(USB_SJTAG_INT_ENA_REG, USB_SJTAG_RX_PKT_INT);
+        else REG_CLR_BIT(USB_SJTAG_INT_ENA_REG, USB_SJTAG_RX_PKT_INT);
+    }
+}
+
+static void usb_rx_isr(void *arg)
+{
+    (void)arg;
+    if (!(REG_READ(USB_SJTAG_INT_ST_REG) & USB_SJTAG_RX_PKT_INT)) return;
+    uint32_t f = spin_lock_irqsave(&usb_cdc_lock);
+    if (usb_cdc_enabled && !usb_uio_claimed) {
+        REG_WRITE(USB_SJTAG_INT_CLR_REG, USB_SJTAG_RX_PKT_INT);
+        usb_rx_fill_locked();
+    }
+    spin_unlock_irqrestore(&usb_cdc_lock, f);
+}
+
+/* The driver and UIO reuse the same source/CPU line, never two IRQ actions. */
+static void usb_rx_attach_locked(void)
+{
+    REG_WRITE(USB_SJTAG_INT_ENA_REG, 0);
+    REG_WRITE(USB_SJTAG_INT_CLR_REG, USB_SJTAG_RX_PKT_INT);
+    usb_irq_ready = irq_attach_ex(0, ETS_USB_SJTAG_SOURCE, CPU_INT_USB, "usb-sjtag", usb_rx_isr, NULL, NULL) == 0;
+    if (usb_irq_ready && usb_cdc_enabled) usb_rx_fill_locked();
+}
+
+int usb_cdc_uio_claim(bool claimed)
 {
     uint32_t f = spin_lock_irqsave(&usb_cdc_lock);
+    if (claimed && (!usb_cdc_enabled || tty_open_refs || usb_tx_busy)) {
+        spin_unlock_irqrestore(&usb_cdc_lock, f);
+        return -EBUSY;
+    }
     usb_uio_claimed = claimed;
+    usb_rx_head = usb_rx_tail = 0;
+    if (claimed) {
+        REG_WRITE(USB_SJTAG_INT_ENA_REG, 0);
+        irq_set_source_mask(0, ETS_USB_SJTAG_SOURCE, false);
+    } else usb_rx_attach_locked();
     spin_unlock_irqrestore(&usb_cdc_lock, f);
+    return 0;
+}
+
+/* Serialize PHY ownership changes with the CDC data path. */
+int usb_cdc_set_enabled(bool enabled)
+{
+    uint32_t f = spin_lock_irqsave(&usb_cdc_lock);
+    if (!enabled && usb_uio_claimed) {
+        spin_unlock_irqrestore(&usb_cdc_lock, f);
+        return -EBUSY;
+    }
+    if (usb_cdc_enabled != enabled) {
+        usb_cdc_enabled = enabled;
+        if (!enabled) usb_tx_cancelled = true;
+        usb_rx_head = usb_rx_tail = 0;
+        if (enabled) {
+            REG_WRITE(USB_SJTAG_INT_CLR_REG, USB_SJTAG_RX_PKT_INT);
+            usb_rx_fill_locked();
+        } else REG_CLR_BIT(USB_SJTAG_INT_ENA_REG, USB_SJTAG_RX_PKT_INT);
+    }
+    spin_unlock_irqrestore(&usb_cdc_lock, f);
+    return 0;
 }
 
 void usb_cdc_init(void)
@@ -134,10 +217,49 @@ int usb_cdc_write(const char *s, size_t n)
 {
     if (!s || !n || usb_otg_active()) return 0;
     uint32_t f = spin_lock_irqsave(&usb_cdc_lock);
+    if (usb_tx_busy || usb_uio_claimed || !usb_cdc_enabled) {
+        spin_unlock_irqrestore(&usb_cdc_lock, f);
+        return 0;
+    }
+    if (!usb_driver_ready) {
+        size_t sent = usb_cdc_tx_inner(s, n, 300u);
+        usb_st.tx_bytes += (uint32_t)sent;
+        spin_unlock_irqrestore(&usb_cdc_lock, f);
+        return (int)sent;
+    }
+    usb_tx_busy = true;
+    usb_tx_cancelled = false;
     bool sof = usb_st.host_connected != 0 || usb_sof_poll_locked();
     uint32_t tmo = usb_st.rx_bytes ? 4000u : (sof ? 2000u : 300u);
-    size_t sent = usb_cdc_tx_inner(s, n, tmo);
+    spin_unlock_irqrestore(&usb_cdc_lock, f);
+
+    size_t sent = 0;
+    bool zlp = n % USB_PACKET_SIZE == 0;
+    ktime_t deadline = ktime_deadline_us(tmo);
+    while (sent < n || zlp) {
+        f = spin_lock_irqsave(&usb_cdc_lock);
+        if (!usb_cdc_enabled || usb_uio_claimed || usb_tx_cancelled) {
+            spin_unlock_irqrestore(&usb_cdc_lock, f);
+            break;
+        }
+        bool ready = (REG_READ(USB_SJTAG_EP1_CONF_REG) & USB_SJTAG_TX_FREE) != 0;
+        if (ready) {
+            if (sent < n) {
+                size_t end = sent + MIN(n - sent, USB_PACKET_SIZE);
+                do {
+                    REG_WRITE(USB_SJTAG_EP1_REG, (uint8_t)s[sent++]);
+                } while (sent < end && (REG_READ(USB_SJTAG_EP1_CONF_REG) & USB_SJTAG_TX_FREE));
+            } else zlp = false;
+            REG_WRITE(USB_SJTAG_EP1_CONF_REG, USB_SJTAG_WR_DONE);
+        }
+        spin_unlock_irqrestore(&usb_cdc_lock, f);
+        if (ready) deadline = ktime_deadline_us(tmo);
+        else if (ktime_get_us() >= deadline) break;
+        else arch_cpu_relax();
+    }
+    f = spin_lock_irqsave(&usb_cdc_lock);
     usb_st.tx_bytes += (uint32_t)sent;
+    usb_tx_busy = false;
     spin_unlock_irqrestore(&usb_cdc_lock, f);
     return (int)sent;
 }
@@ -196,19 +318,18 @@ int usb_cdc_write_polled(const char *s, size_t n)
     return total;
 }
 
-/* Bound each interrupt-disabled RX burst to one full-speed USB packet. */
+/* Poll as well as using IRQs, including early boot and masked IRQ recovery. */
 XIP_TEXT size_t usb_cdc_read_buf(uint8_t *buf, size_t n)
 {
-    if (usb_otg_active()) return 0;
+    if (!buf || !n || usb_otg_active()) return 0;
     uint32_t f = spin_lock_irqsave(&usb_cdc_lock);
     size_t got = 0;
-    n = MIN(n, 64u);
-    while (got < n && (REG_READ(USB_SJTAG_EP1_CONF_REG) & USB_SJTAG_RX_AVAIL))
-        buf[got++] = (uint8_t)REG_READ(USB_SJTAG_EP1_REG);
-    if (got) {
-        usb_st.host_connected = 1;
-        usb_st.vbus_present = 1;
-        usb_st.rx_bytes += got;
+    if (usb_cdc_enabled && !usb_uio_claimed) {
+        if (usb_rx_head == usb_rx_tail) usb_rx_fill_locked();
+        got = MIN(MIN(n, USB_PACKET_SIZE), usb_rx_head - usb_rx_tail);
+        for (size_t i = 0; i < got; i++) buf[i] = usb_rx_ring[usb_rx_tail++ & USB_RX_RING_MASK];
+        if (usb_irq_ready && usb_rx_head - usb_rx_tail <= USB_RX_RING_SIZE - USB_PACKET_SIZE &&
+            !(REG_READ(USB_SJTAG_INT_ENA_REG) & USB_SJTAG_RX_PKT_INT)) usb_rx_fill_locked();
     }
     spin_unlock_irqrestore(&usb_cdc_lock, f);
     return got;
@@ -225,6 +346,7 @@ static XIP_TEXT int tty_open(void *priv, struct vfs_file *f, int flags)
     (void)priv; (void)f; (void)flags;
     if (usb_otg_active()) return -ENODEV;
     uint32_t irq = spin_lock_irqsave(&usb_cdc_lock);
+    if (usb_uio_claimed || !usb_cdc_enabled) { spin_unlock_irqrestore(&usb_cdc_lock, irq); return -EBUSY; }
     tty_open_refs++;
     spin_unlock_irqrestore(&usb_cdc_lock, irq);
     return 0;
@@ -296,6 +418,7 @@ static XIP_TEXT int tty_ioctl(void *priv, struct vfs_file *f, uint32_t cmd, void
     if (cmd == DYAD_UART_FLUSH) {
         if (usb_otg_active()) return -ENODEV;
         uint32_t irq = spin_lock_irqsave(&usb_cdc_lock);
+        if (usb_tx_busy || !usb_cdc_enabled || usb_uio_claimed) { spin_unlock_irqrestore(&usb_cdc_lock, irq); return -EBUSY; }
         REG_WRITE(USB_SJTAG_EP1_CONF_REG, USB_SJTAG_WR_DONE);
         spin_unlock_irqrestore(&usb_cdc_lock, irq);
         return 0;
@@ -357,6 +480,10 @@ static const struct dev_ops usb_ops = { .ioctl = usb_ioctl, .read = usb_read, .w
 
 static int tty_dev_init(void)
 {
+    uint32_t f = spin_lock_irqsave(&usb_cdc_lock);
+    usb_rx_attach_locked();
+    usb_driver_ready = true;
+    spin_unlock_irqrestore(&usb_cdc_lock, f);
     dev_register("usb", &usb_ops, NULL, DEV_F_LOCAL_ONLY);
     return dev_register("tty", &tty_ops, NULL, DEV_F_LOCAL_ONLY);
 }

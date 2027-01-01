@@ -242,6 +242,8 @@ static void phy_select_otg(bool enabled)
     udelay(100);
 }
 
+extern int usb_cdc_set_enabled(bool enabled);
+
 bool usb_otg_active(void)
 {
     return otg_switching || active_mode != DYAD_USB_MODE_CDC || usb_otg_get_role() == DYAD_USB_ROLE_HOST;
@@ -274,6 +276,8 @@ int usb_otg_set_mode(uint32_t mode)
         goto out;
     }
     if (mode == active_mode) goto out;
+    rc = usb_cdc_set_enabled(false);
+    if (rc < 0) goto out;
     bool was_active = otg_ready;
     otg_switching = true;
     otg_ready = false;
@@ -310,6 +314,7 @@ int usb_otg_set_mode(uint32_t mode)
     disk_ejected = false;
     otg_ready = mode != DYAD_USB_MODE_CDC;
     otg_switching = false;
+    if (mode == DYAD_USB_MODE_CDC) (void)usb_cdc_set_enabled(true);
 out:
     spin_unlock_irqrestore(&usb_lock, irq);
     return rc;
@@ -327,15 +332,19 @@ int usb_otg_set_role(uint32_t role)
         spin_unlock_irqrestore(&usb_lock, irq);
         return 0;
     }
+    int rc = usb_cdc_set_enabled(false);
+    if (rc < 0) { spin_unlock_irqrestore(&usb_lock, irq); return rc; }
     otg_switching = true;
     spin_unlock_irqrestore(&usb_lock, irq);
 
-    int rc = 0;
+    rc = 0;
     if (role == DYAD_USB_ROLE_HOST) rc = usb_host_init_mode();
     else usb_host_stop_mode();
 
     irq = spin_lock_irqsave(&usb_lock);
     otg_switching = false;
+    if (usb_otg_get_role() == DYAD_USB_ROLE_DEVICE && active_mode == DYAD_USB_MODE_CDC)
+        (void)usb_cdc_set_enabled(true);
     spin_unlock_irqrestore(&usb_lock, irq);
     return rc;
 }

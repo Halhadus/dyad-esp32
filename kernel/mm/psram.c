@@ -151,7 +151,7 @@ static XIP_TEXT bool psram_verify_data(size_t size, size_t *fail_off_out,
         uint32_t pattern = pass ? 0xa55a3cc3u : 0x5aa5c33cu;
         for (size_t off = 0; off < size; off += 65536u) {
             size_t span = MIN(size - off, 65536u);
-            volatile uint32_t *slot = (volatile uint32_t *)(uintptr_t)(PSRAM_DADDR_BASE + off);
+            uint32_t *slot = (uint32_t *)(uintptr_t)(PSRAM_DADDR_BASE + off);
             for (size_t j = 0; j < span / 4u; j++) slot[j] = pattern ^ (uint32_t)(off + j * 4u);
             memw();
             rom_Cache_WriteBack_Addr(PSRAM_DADDR_BASE + off, span);
@@ -160,7 +160,9 @@ static XIP_TEXT bool psram_verify_data(size_t size, size_t *fail_off_out,
         for (size_t off = 0; off < size; off += 65536u) {
             size_t span = MIN(size - off, 65536u);
             Cache_Invalidate_Addr(PSRAM_DADDR_BASE + off, span);
-            volatile uint32_t *slot = (volatile uint32_t *)(uintptr_t)(PSRAM_DADDR_BASE + off);
+            /* Order normal RAM loads after invalidation; do not serialize every word. */
+            memw();
+            const uint32_t *slot = (uint32_t *)(uintptr_t)(PSRAM_DADDR_BASE + off);
             for (size_t j = 0; j < span / 4u; j++) {
                 uint32_t exp = pattern ^ (uint32_t)(off + j * 4u), got = slot[j];
                 if (got != exp) {

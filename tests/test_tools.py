@@ -69,7 +69,7 @@ def test_upload_close_error():
     from unittest.mock import patch
 
     result = (0, 0, struct.pack("<i", 3))
-    with patch.object(dyadctl, "xfer", side_effect=[result, result, TimeoutError("close")]):
+    with patch.object(dyadctl, "xfer", side_effect=[result, result, TimeoutError("close"), result]):
         try:
             dyadctl.upload(None, io.BytesIO(b"elf"), "/bin/test.elf")
         except TimeoutError as error:
@@ -77,14 +77,14 @@ def test_upload_close_error():
         else:
             raise AssertionError("upload reported success after close failed")
 
-    with patch.object(dyadctl, "xfer", side_effect=[result, IOError("write"), TimeoutError("close")]) as xfer:
+    with patch.object(dyadctl, "xfer", side_effect=[result, IOError("write"), TimeoutError("close"), result]) as xfer:
         try:
             dyadctl.upload(None, io.BytesIO(b"elf"), "/bin/test.elf")
         except IOError as error:
             assert str(error) == "write"
         else:
             raise AssertionError("upload hid the original write failure")
-        assert xfer.call_args.args[1] == dyadctl.HC_FS_CLOSE
+        assert [c.args[1] for c in xfer.call_args_list] == [dyadctl.HC_FS_OPEN, dyadctl.HC_FS_WRITE, dyadctl.HC_FS_CLOSE, dyadctl.HC_FS_UNLINK]
     print("[PASS] failed upload writes and finalization propagate to the caller")
 
 def test_upload_frame_limit():
@@ -92,18 +92,27 @@ def test_upload_frame_limit():
     data = bytes(range(256)) * 11
     handle = struct.pack("<i", 3)
     chunks = []
+    paths = []
     def rpc(ser, cmd, payload):
         if cmd == dyadctl.HC_FS_OPEN:
+            assert struct.unpack("<i", payload[:4])[0] == dyadctl.O_WRONLY | dyadctl.O_CREAT | dyadctl.O_EXCL
+            paths.append(payload[4:])
+            assert paths[0].startswith(b"/tmp/.dyad-upload-")
             return (cmd, 0, handle)
         if cmd == dyadctl.HC_FS_WRITE:
             assert payload[:4] == handle
             assert len(dyadctl.frame(cmd, payload)) <= 1548
             chunks.append(payload[4:])
             return (cmd, 0, struct.pack("<i", len(payload) - 4))
-        assert cmd == dyadctl.HC_FS_CLOSE and payload == handle
+        if cmd == dyadctl.HC_FS_RENAME:
+            paths.append(payload.split(b"\0")[0])
+            assert payload == paths[0] + b"\0/tmp/file"
+        else:
+            assert cmd == dyadctl.HC_FS_CLOSE and payload == handle
         return (cmd, 0, struct.pack("<i", 0))
     with patch.object(dyadctl, "xfer", side_effect=rpc):
         assert dyadctl.upload(None, io.BytesIO(data), "/tmp/file") == len(data)
+    assert paths[0] == paths[1]
     assert b"".join(chunks) == data
     assert [len(c) for c in chunks] == [1536, len(data) - 1536]
     print("[PASS] upload fills the host frame without exceeding its payload limit")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 import binascii
-import argparse, errno, struct, sys, time
+import argparse, errno, posixpath, secrets, struct, sys, time
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -27,6 +27,8 @@ HC_FS_READ    = 0x11
 HC_FS_WRITE   = 0x12
 HC_FS_CLOSE   = 0x13
 HC_FS_UNLINK  = 0x15
+HC_FS_STATFS  = 0x17
+HC_FS_RENAME  = 0x18
 HC_EXEC       = 0x20
 HC_WAITPID    = 0x21
 HC_EXEC_PEER  = 0x23
@@ -42,6 +44,7 @@ O_RDONLY = 0x0000
 O_WRONLY = 0x0001
 O_CREAT = 0x0200
 O_TRUNC = 0x0400
+O_EXCL = 0x0800
 
 def crc16_ccitt(data: bytes, crc: int = 0) -> int:
     return binascii.crc_hqx(data, crc)
@@ -120,14 +123,41 @@ def remote_file(ser, path, flags):
         xfer(ser, HC_FS_CLOSE, handle)
 
 def upload(ser, source, remote):
-    sent = 0
-    with remote_file(ser, remote, O_WRONLY | O_CREAT | O_TRUNC) as handle:
-        while chunk := source.read(FS_WRITE_CHUNK_SIZE):
-            _, _, result = xfer(ser, HC_FS_WRITE, handle + chunk)
-            if struct.unpack("<i", result)[0] != len(chunk):
-                raise IOError("short filesystem write")
-            sent += len(chunk)
-    return sent
+    target = encode_path(remote)
+    parent, name = posixpath.split(remote)
+    if not name or name in (".", ".."):
+        raise ValueError("invalid remote filename")
+    prefix = parent.rstrip("/") + "/" if parent else ""
+    room = 95 - len(prefix.encode())
+    if room <= 0:
+        raise ValueError("remote directory path too long")
+    for _ in range(16):
+        name = (".dyad-upload-" + secrets.token_hex(8)) if room >= 29 else secrets.token_hex(16)
+        temp = prefix + name[:room]
+        if posixpath.basename(temp) == posixpath.basename(remote):
+            continue
+        created = False
+        sent = 0
+        try:
+            with remote_file(ser, temp, O_WRONLY | O_CREAT | O_EXCL) as handle:
+                created = True
+                while chunk := source.read(FS_WRITE_CHUNK_SIZE):
+                    _, _, result = xfer(ser, HC_FS_WRITE, handle + chunk)
+                    if struct.unpack("<i", result)[0] != len(chunk):
+                        raise IOError("short filesystem write")
+                    sent += len(chunk)
+            xfer(ser, HC_FS_RENAME, encode_path(temp) + b"\0" + target)
+            return sent
+        except BaseException as exc:
+            if created:
+                try:
+                    xfer(ser, HC_FS_UNLINK, encode_path(temp))
+                except Exception:
+                    pass
+            elif isinstance(exc, DeviceError) and exc.status == -errno.EEXIST:
+                continue
+            raise
+    raise FileExistsError("cannot reserve a temporary remote file")
 
 def download(ser, remote, destination):
     received = 0
@@ -203,6 +233,8 @@ def main():
     w = sub.add_parser("wait")
     w.add_argument("pid", type=int)
     w.add_argument("--timeout", type=float, default=30.0)
+    statfs = sub.add_parser("df")
+    statfs.add_argument("path", nargs="?", default="/")
     rm = sub.add_parser("rm")
     rm.add_argument("path")
     a = p.parse_args()
@@ -294,6 +326,10 @@ def main():
                 time.sleep(0.05)
             else:
                 raise TimeoutError(f"process {a.pid} did not exit")
+        elif a.cmd == "df":
+            _, _, data = xfer(ser, HC_FS_STATFS, encode_path(a.path))
+            bsize, blocks, free, _, ftype = struct.unpack("<5I", data)
+            print(f"{(blocks - free) * bsize}/{blocks * bsize} bytes used, {free * bsize} free (type={ftype:#x})")
         elif a.cmd == "rm":
             _, fl, _ = xfer(ser, HC_FS_UNLINK, encode_path(a.path))
             print(f"rm {a.path} err={bool(fl & 0x40)}")

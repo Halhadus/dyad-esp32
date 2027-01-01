@@ -6,12 +6,13 @@
 
 static uint8_t disk[CONFIG_FS_SIZE];
 static struct thread thread = { .tid = 1, .cpumask = 3 };
-static unsigned core = 1, programs, erases;
+static unsigned core = 1, programs, erases, reads;
+static struct proc caller;
 static size_t storage, limit = SIZE_MAX;
 static bool fail_program, fail_affinity, fail_lock;
 
 struct thread *current_thread(void) { return &thread; }
-struct proc *proc_current(void) { return NULL; }
+struct proc *proc_current(void) { return &caller; }
 unsigned smp_online_count(void) { return 2; }
 int cpu_id(void) { return (int)core; }
 void sched_yield(void) { assert(thread.cpumask == 1); core = 0; }
@@ -60,6 +61,7 @@ static uint8_t *flash_ptr(uint32_t addr, size_t n)
 }
 int flash_read(uint32_t addr, void *buf, size_t n)
 {
+    reads++;
     memcpy(buf, flash_ptr(addr, n), n);
     return 0;
 }
@@ -103,29 +105,36 @@ int main(void)
     assert(bd_lock(&lfs_cfg) < 0 && fs_lock.recursion == 0);
     fail_lock = false;
 
-    assert(bd_lock(&lfs_cfg) == 0);
-    lfs_owner_set("/file", 1);
-    lfs_owner_save();
-    assert(!lfs_owner_dirty);
-    unsigned before = programs + erases;
-    lfs_owner_set("/file", 1);
-    lfs_owner_clear("/absent");
-    lfs_owner_save();
-    assert(programs + erases == before);
-    lfs_owner_set("/file", 2);
-    fail_program = true;
-    lfs_owner_save();
-    assert(lfs_owner_dirty);
-    fail_program = false;
-    lfs_owner_save();
-    assert(!lfs_owner_dirty);
-    assert(bd_unlock(&lfs_cfg) == 0);
-    memset(lfs_owners, 0, sizeof(lfs_owners));
-    lfs_owner_load();
-    assert(lfs_owner_lookup("/file", 0) == 2);
-
+    /* Owner metadata has no path-hash collisions or 16-file capacity limit. */
     struct vfs_file f = { .flags = DYAD_O_RDWR | DYAD_O_CREAT | DYAD_O_APPEND };
+    caller.rgroup_id = 2;
+    char name[32];
+    for (int i = 0; i < 24; i++) {
+        snprintf(name, sizeof(name), "/owner-%d", i);
+        assert(lfs_open_v(NULL, &f, name, f.flags, 0) == 0);
+        assert(lfs_owner_lookup(name) == 2);
+        assert(lfs_close_v(&f) == 0);
+    }
+    assert(lfs_unmount(&g_lfs) == 0);
+    assert(lfs_mount(&g_lfs, &lfs_cfg) == 0);
+    for (int i = 0; i < 24; i++) {
+        snprintf(name, sizeof(name), "/owner-%d", i);
+        assert(lfs_owner_lookup(name) == 2);
+        assert(lfs_unlink_v(NULL, name) == 0);
+    }
     assert(lfs_open_v(NULL, &f, "/file", f.flags, 0) == 0);
+    assert(lfs_owner_lookup("/file") == 2);
+    assert(lfs_rename_v(NULL, "/file", "/renamed") == -EBUSY);
+    assert(lfs_unlink_v(NULL, "/file") == -EBUSY);
+    struct vfs_file other = { .flags = DYAD_O_RDWR };
+    assert(lfs_open_v(NULL, &other, "/file", other.flags, 0) == -EBUSY);
+    assert(lfs_close_v(&f) == 0);
+    assert(lfs_rename_v(NULL, "/file", "/renamed") == 0);
+    assert(lfs_owner_lookup("/renamed") == 2);
+    assert(lfs_rename_v(NULL, "/renamed", "/file") == 0);
+    assert(lfs_open_v(NULL, &f, "/file", f.flags, 0) == 0);
+    caller.rgroup_id = 0;
+    unsigned before;
     assert(lfs_write_v(&f, "abcd", 4) == 4 && storage == 4);
     assert(lfs_lseek_v(&f, 100, DYAD_SEEK_SET) == 100);
     assert(lfs_write_v(&f, "ef", 2) == 2 && storage == 6);
@@ -157,6 +166,11 @@ int main(void)
     assert(lfs_open_v(NULL, &f, "/old", f.flags, 0) == 0);
     assert(lfs_read_v(&f, buf, sizeof(buf)) == sizeof(buf) && memcmp(buf, "legacy", sizeof(buf)) == 0);
     assert(lfs_close_v(&f) == 0);
+    struct dyad_statfs st1, st2;
+    assert(lfs_statfs_v(NULL, &st1) == 0);
+    before = reads;
+    assert(lfs_statfs_v(NULL, &st2) == 0);
+    assert(st1.f_bfree == st2.f_bfree && reads == before);
     static uint8_t tx[8193], rx[8193];
     for (size_t i = 0; i < sizeof(tx); i++) tx[i] = (uint8_t)(i ^ (i >> 8));
     f.flags = DYAD_O_RDWR | DYAD_O_CREAT;
@@ -167,6 +181,7 @@ int main(void)
         assert(lfs_write_v(&f, tx + i, n) == (ssize_t)n);
         i += n;
     }
+    assert(lfs_statfs_v(NULL, &st2) == 0 && st2.f_bfree < st1.f_bfree);
     assert(lfs_close_v(&f) == 0);
     assert(programs - before < 32u);
     f.flags = DYAD_O_RDONLY;
@@ -178,5 +193,16 @@ int main(void)
     }
     assert(memcmp(tx, rx, sizeof(tx)) == 0);
     assert(lfs_close_v(&f) == 0);
-    puts("[PASS] LittleFS transaction nesting, CPU pinning, owner persistence, append, quota, cache migration and bulk I/O");
+    assert(lfs_statfs_v(NULL, &st2) == 0 && st2.f_bfree < st1.f_bfree);
+    unsigned cached = reads;
+    assert(lfs_statfs_v(NULL, &st2) == 0 && reads == cached);
+    f.flags = DYAD_O_RDWR | DYAD_O_CREAT;
+    assert(lfs_open_v(NULL, &f, "/replace", f.flags, 0) == 0);
+    assert(lfs_write_v(&f, "xyz", 3) == 3 && lfs_close_v(&f) == 0);
+    size_t charged = storage;
+    assert(lfs_rename_v(NULL, "/replace", "/replace") == 0 && storage == charged);
+    assert(lfs_rename_v(NULL, "/replace", "/bulk") == 0 && storage == charged - sizeof(tx));
+    assert(lfs_statfs_v(NULL, &st2) == 0 && st2.f_bfree == st1.f_bfree);
+    assert(lfs_unlink_v(NULL, "/bulk") == 0 && storage == 0);
+    puts("[PASS] LittleFS transaction nesting, CPU pinning, per-file ownership, append, quota, unique cached statfs, rename replacement and bulk I/O");
 }
