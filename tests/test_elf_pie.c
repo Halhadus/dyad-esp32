@@ -152,6 +152,32 @@ int main(void)
     test_synthetic_pie();
     test_flash_elf();
 
+    /* Validate each shipped PIE, not just the large relocation stress image. */
+    static const char *const apps[] = {
+        "hello", "led_demo", "rng_demo", "sensors_pm_demo", "timers_pwm_demo", "comm_demo",
+        "fs_demo", "dsp_demo", "region_probe", "smp_bench", "dyad_bench", "dyad_bench_hw",
+        "crypto_test", "crypto_ext", "hw_probe", "uio_led", "checkpoint_probe", "arena-large",
+        "preempt-a", "preempt-b"
+    };
+    unsigned checked = 0;
+    for (size_t i = 0; i < ARRAY_SIZE(apps); i++) {
+        char path[128];
+        snprintf(path, sizeof(path), "../build/apps/%s.elf", apps[i]);
+        size_t n;
+        uint8_t *img = read_file(path, &n);
+        if (!img) continue;
+        void *entry = NULL, *base = NULL;
+        size_t span = 0;
+        struct elf_alloc *al = NULL;
+        int rc = elf_load_internal(img, n, &entry, &base, &span, false, &al, NULL, NULL);
+        if (rc < 0) fprintf(stderr, "Invalid PIE: %s (%d)\n", path, rc);
+        assert(rc == 0);
+        elf_release_alloc(al);
+        free(img);
+        checked++;
+    }
+    printf("[PASS] %u shipped PIE images pass loader relocation checks\n", checked);
+
     /* 1. Test dynamic split-bus PIE relocation against the real >160 KiB Xtensa big_pie.elf if built */
     size_t len = 0;
     uint8_t *elf = read_file("../build/apps/big_pie.elf", &len);

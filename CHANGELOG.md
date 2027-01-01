@@ -3,6 +3,14 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [1.0.001] - 2027-01-01
+
+- Prefer SRAM for smaller PIE code and data when internal memory watermarks permit; retain PSRAM for larger images and fall back according to actual allocation availability.
+- Finish self-affinity migration before returning to application code; add immediate core checks and warmed median CPU/PIE measurements with maximum cycle counts.
+- Prefer 80 MHz Quad PSRAM with 40/20 MHz fallback, verify every mapped word in two polarities before heap attachment and retry slower clocks when instruction fetch fails.
+- Use 512-byte LittleFS caches while retaining the existing inline file limit; align host uploads to 1536-byte chunks within the existing UART receive ring.
+- Add LittleFS cache migration, bulk transfer, and SMP affinity/placement regression tests.
+
 ## [1.0.0] - 2027-01-01
 
 - Make split-bus Xtensa PIE the default SDK linker profile. Load RX/RW segments dynamically into executable PSRAM and data memory, with an aligned internal 64 KiB SRAM code pool as fallback. Validate ELF headers, segment bounds/alignment, supported dynamic tags and relative relocations.

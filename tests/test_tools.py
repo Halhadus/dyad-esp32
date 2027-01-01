@@ -97,7 +97,7 @@ def test_upload_frame_limit():
             return (cmd, 0, handle)
         if cmd == dyadctl.HC_FS_WRITE:
             assert payload[:4] == handle
-            assert len(dyadctl.frame(cmd, payload)) <= 1280
+            assert len(dyadctl.frame(cmd, payload)) <= 1548
             chunks.append(payload[4:])
             return (cmd, 0, struct.pack("<i", len(payload) - 4))
         assert cmd == dyadctl.HC_FS_CLOSE and payload == handle
@@ -105,7 +105,7 @@ def test_upload_frame_limit():
     with patch.object(dyadctl, "xfer", side_effect=rpc):
         assert dyadctl.upload(None, io.BytesIO(data), "/tmp/file") == len(data)
     assert b"".join(chunks) == data
-    assert [len(c) for c in chunks] == [1268, 1268, len(data) - 2536]
+    assert [len(c) for c in chunks] == [1536, len(data) - 1536]
     print("[PASS] upload fills the host frame without exceeding its payload limit")
 
 def test_download():

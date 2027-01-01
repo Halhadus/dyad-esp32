@@ -4,6 +4,19 @@
 #include "bench_gdma.h"
 #include "bench_common.h"
 
+#define BENCH_SAMPLES 7u
+
+static uint32_t median(uint32_t v[BENCH_SAMPLES])
+{
+    for (unsigned i = 1; i < BENCH_SAMPLES; i++) {
+        uint32_t x = v[i];
+        unsigned j = i;
+        while (j && v[j - 1] > x) { v[j] = v[j - 1]; j--; }
+        v[j] = x;
+    }
+    return v[BENCH_SAMPLES / 2u];
+}
+
 int main(void)
 {
     int fails = 0;
@@ -19,10 +32,18 @@ int main(void)
     log_kv("sys", ok, "cpus", si.cpus, "procs", si.nprocs);
     if (!ok) fails++;
 
-    uint32_t t0 = dyad_ccount();
+    uint32_t t0, int_samples[BENCH_SAMPLES], pie_samples[BENCH_SAMPLES], fpu_samples[BENCH_SAMPLES];
     volatile uint32_t sum = 0;
-    for (uint32_t i = 0; i < 4096u; i++) sum += i * 3u + 1u;
-    uint32_t c_int = dyad_ccount() - t0;
+    int int_ok = 1;
+    for (unsigned j = 0; j <= BENCH_SAMPLES; j++) {
+        sum = 0;
+        t0 = dyad_ccount();
+        for (uint32_t i = 0; i < 4096u; i++) sum += i * 3u + 1u;
+        uint32_t elapsed = dyad_ccount() - t0;
+        if (j) int_samples[j - 1] = elapsed;
+        int_ok = int_ok && sum == 25163776u;
+    }
+    uint32_t c_int = median(int_samples);
 
     int8_t a8[64] __attribute__((aligned(16)));
     int8_t b8[64] __attribute__((aligned(16)));
@@ -33,17 +54,27 @@ int main(void)
     for (int i = 0; i < 64; i++) { a8[i] = 100; b8[i] = 50; o8[i] = 0; }
     for (int i = 0; i < 16; i++) { a16[i] = 3; b16[i] = 4; af[i] = 1.5f; bf[i] = 2.0f; }
 
-    t0 = dyad_ccount();
-    dyad_vec_add_i8(a8, b8, o8, 4);
-    uint32_t c_pie = dyad_ccount() - t0;
+    for (unsigned j = 0; j <= BENCH_SAMPLES; j++) {
+        t0 = dyad_ccount();
+        dyad_vec_add_i8(a8, b8, o8, 4);
+        uint32_t elapsed = dyad_ccount() - t0;
+        if (j) pie_samples[j - 1] = elapsed;
+    }
+    uint32_t c_pie = median(pie_samples);
     int pie_ok = 1;
     for (int i = 0; i < 64; i++) if (o8[i] != 127) { pie_ok = 0; break; }
     int32_t dot16 = dyad_vec_dot_i16(a16, b16, 2);
 
-    t0 = dyad_ccount();
-    volatile float dotf = dyad_vec_dot_f32(af, bf, 16);
-    __asm__ volatile("" ::: "memory");
-    uint32_t c_fpu = dyad_ccount() - t0;
+    volatile float dotf;
+    int fpu_ok = 1;
+    for (unsigned j = 0; j <= BENCH_SAMPLES; j++) {
+        t0 = dyad_ccount();
+        dotf = dyad_vec_dot_f32(af, bf, 16);
+        uint32_t elapsed = dyad_ccount() - t0;
+        if (j) fpu_samples[j - 1] = elapsed;
+        fpu_ok = fpu_ok && dotf == 48.0f;
+    }
+    uint32_t c_fpu = median(fpu_samples);
 
     int fd = dyad_open("/dev/dsp", DYAD_O_RDONLY, 0);
     struct dyad_dsp_info di = {0};
@@ -51,10 +82,11 @@ int main(void)
     ok = (fd >= 0 && dyad_ioctl(fd, DYAD_DSP_GET_INFO, &di) == 0 &&
           di.has_pie && di.has_fpu && (di.selftest_ok & 0x7u) == 0x7u &&
           dyad_ioctl(fd, DYAD_DSP_BENCH, &db) == 0 && (db.ext_mask & 0x3fu) == 0x3fu &&
-          pie_ok && dot16 == 192 && dotf == 48.0f);
+          int_ok && pie_ok && dot16 == 192 && fpu_ok);
     if (fd >= 0) dyad_close(fd);
     log_kv("cpu", ok, "int", c_int, "fpu", c_fpu);
     log_kv("pie", ok, "add", c_pie, "ext", db.ext_mask);
+    log_kv("cpu_max", ok, "int", int_samples[BENCH_SAMPLES - 1], "fpu", fpu_samples[BENCH_SAMPLES - 1]);
     if (!ok) fails++;
 
     uint8_t mb[64], mr[64];

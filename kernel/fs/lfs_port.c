@@ -82,8 +82,9 @@ static int bd_erase(const struct lfs_config *c, lfs_block_t block)
 
 static int bd_sync(const struct lfs_config *c) { (void)c; return LFS_ERR_OK; }
 
-static uint8_t lfs_rbuf[256] __aligned(4);
-static uint8_t lfs_pbuf[256] __aligned(4);
+#define LFS_CACHE_SIZE 512u
+static uint8_t lfs_rbuf[LFS_CACHE_SIZE] __aligned(4);
+static uint8_t lfs_pbuf[LFS_CACHE_SIZE] __aligned(4);
 /* One lookahead bit per block, rounded to an 8-byte boundary. */
 static uint8_t lfs_lbuf[ALIGN_UP((CONFIG_FS_SIZE / FLASH_SECTOR_SIZE + 7u) / 8u, 8u)];
 
@@ -99,7 +100,8 @@ static const struct lfs_config lfs_cfg = {
     .block_size = FLASH_SECTOR_SIZE,
     .block_count = CONFIG_FS_SIZE / FLASH_SECTOR_SIZE,
     .block_cycles = 500,
-    .cache_size = 256,
+    .cache_size = LFS_CACHE_SIZE,
+    .inline_max = 256,
     .lookahead_size = sizeof(lfs_lbuf),
     .read_buffer = lfs_rbuf,
     .prog_buffer = lfs_pbuf,
@@ -180,7 +182,7 @@ static void lfs_owner_save(void)
 
     lfs_file_t f;
     struct lfs_file_config cfg = { 0 };
-    uint8_t buf[256];
+    uint8_t buf[LFS_CACHE_SIZE];
     cfg.buffer = buf;
     if (lfs_file_opencfg(&g_lfs, &f, "/etc/.fsq.tmp",
                          LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC, &cfg) == LFS_ERR_OK) {
@@ -200,7 +202,7 @@ static void lfs_owner_load(void)
     memset(snap, 0, sizeof(snap));
     lfs_file_t f;
     struct lfs_file_config cfg = { 0 };
-    uint8_t buf[256];
+    uint8_t buf[LFS_CACHE_SIZE];
     cfg.buffer = buf;
     if (lfs_file_opencfg(&g_lfs, &f, "/etc/.fsq", LFS_O_RDONLY, &cfg) == LFS_ERR_OK) {
         lfs_ssize_t r = lfs_file_read(&g_lfs, &f, snap, sizeof(snap));
@@ -282,7 +284,7 @@ static void lfs_owner_move(const char *oldp, const char *newp)
 struct lfs_handle {
     lfs_file_t file;
     struct lfs_file_config cfg;
-    uint8_t buf[256];
+    uint8_t buf[LFS_CACHE_SIZE];
     int8_t owner_rg;
 };
 

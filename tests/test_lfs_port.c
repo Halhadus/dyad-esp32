@@ -138,5 +138,45 @@ int main(void)
     assert(lfs_close_v(&f) == 0);
     assert(lfs_unlink_v(NULL, "/file") == 0 && storage == 0);
     assert(thread.cpumask == 3 && fs_lock.recursion == 0);
-    puts("[PASS] LittleFS transaction nesting, CPU pinning, owner persistence, append and quota accounting");
+    /* Mount a filesystem created with the previous cache size, then verify
+     * sequential data across cache and erase-block boundaries. */
+    assert(lfs_unmount(&g_lfs) == 0);
+    struct lfs_config old_cfg = lfs_cfg;
+    old_cfg.cache_size = 256;
+    assert(lfs_mount(&g_lfs, &old_cfg) == 0);
+    uint8_t old_buf[256];
+    struct lfs_file_config old_file_cfg = { .buffer = old_buf };
+    lfs_file_t old_file;
+    assert(lfs_file_opencfg(&g_lfs, &old_file, "/old", LFS_O_WRONLY | LFS_O_CREAT, &old_file_cfg) == 0);
+    assert(lfs_file_write(&g_lfs, &old_file, "legacy", 6) == 6);
+    assert(lfs_file_close(&g_lfs, &old_file) == 0);
+    assert(lfs_unmount(&g_lfs) == 0);
+    assert(lfs_mount(&g_lfs, &lfs_cfg) == 0);
+    limit = SIZE_MAX;
+    f.flags = DYAD_O_RDONLY;
+    assert(lfs_open_v(NULL, &f, "/old", f.flags, 0) == 0);
+    assert(lfs_read_v(&f, buf, sizeof(buf)) == sizeof(buf) && memcmp(buf, "legacy", sizeof(buf)) == 0);
+    assert(lfs_close_v(&f) == 0);
+    static uint8_t tx[8193], rx[8193];
+    for (size_t i = 0; i < sizeof(tx); i++) tx[i] = (uint8_t)(i ^ (i >> 8));
+    f.flags = DYAD_O_RDWR | DYAD_O_CREAT;
+    assert(lfs_open_v(NULL, &f, "/bulk", f.flags, 0) == 0);
+    before = programs;
+    for (size_t i = 0; i < sizeof(tx);) {
+        size_t n = MIN(sizeof(tx) - i, 1536u);
+        assert(lfs_write_v(&f, tx + i, n) == (ssize_t)n);
+        i += n;
+    }
+    assert(lfs_close_v(&f) == 0);
+    assert(programs - before < 32u);
+    f.flags = DYAD_O_RDONLY;
+    assert(lfs_open_v(NULL, &f, "/bulk", f.flags, 0) == 0);
+    for (size_t i = 0; i < sizeof(rx);) {
+        size_t n = MIN(sizeof(rx) - i, 511u);
+        assert(lfs_read_v(&f, rx + i, n) == (ssize_t)n);
+        i += n;
+    }
+    assert(memcmp(tx, rx, sizeof(tx)) == 0);
+    assert(lfs_close_v(&f) == 0);
+    puts("[PASS] LittleFS transaction nesting, CPU pinning, owner persistence, append, quota, cache migration and bulk I/O");
 }

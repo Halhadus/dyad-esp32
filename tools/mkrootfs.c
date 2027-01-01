@@ -63,7 +63,7 @@ int main(int argc, char **argv)
     struct lfs_config cfg = {
         .read = read_block, .prog = program_block, .erase = erase_block, .sync = sync_blocks,
         .read_size = 16, .prog_size = 32, .block_size = BLOCK_BYTES, .block_count = BLOCKS,
-        .block_cycles = 500, .cache_size = 256, .lookahead_size = 256
+        .block_cycles = 500, .cache_size = 512, .inline_max = 256, .lookahead_size = 256
     };
     lfs_t fs;
     if (lfs_format(&fs, &cfg) < 0 || lfs_mount(&fs, &cfg) < 0) return 1;

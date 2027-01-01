@@ -214,7 +214,7 @@ struct dyad_meminfo {
 
 struct dyad_sysinfo {
     char     kernel[16];    /* "dyad" */
-    char     version[16];   /* "1.0.0" */
+    char     version[16];   /* "1.0.001" */
     char     build[32];     /* build info */
     uint8_t  cpus;          /* 2 */
     uint8_t  secure;        /* bit0 secure boot, bit1 flash enc */

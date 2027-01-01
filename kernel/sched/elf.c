@@ -463,6 +463,28 @@ size_t elf_xip_ram_used(void)
 }
 
 #ifndef DYAD_ELF_ARENA_TEST
+#ifndef HOST_TEST
+/* Prefer latency-sensitive images in SRAM only while the scheduler and kernel
+ * retain their internal-memory reserve. These are placement preferences, not ABI limits. */
+static bool elf_internal_headroom(size_t bytes)
+{
+    struct mm_zone_info z;
+    if (mm_zone_get_info(ZONE_INTERNAL, &z) < 0) return false;
+    size_t reserve = z.watermark_high + CONFIG_PROC_STACK_DEF;
+    return z.free_bytes > reserve && bytes <= z.free_bytes - reserve;
+}
+
+static uint8_t *elf_alloc_data(size_t align, size_t size)
+{
+    uint8_t *p = NULL;
+    if (size <= 4096u && elf_internal_headroom(size))
+        p = kmemalign(align, size, MEM_INTERNAL | MEM_ZERO);
+    if (!p) p = kmemalign(align, size, MEM_PSRAM | MEM_ZERO);
+    if (!p) p = kmemalign(align, size, MEM_INTERNAL | MEM_ZERO);
+    return p;
+}
+#endif
+
 static XIP_TEXT int elf_load_split_pie_alloc(const uint8_t *bytes, size_t len,
                                              const struct elf32_ehdr *eh,
                                              const struct elf32_phdr *text,
@@ -511,7 +533,24 @@ static XIP_TEXT int elf_load_split_pie_alloc(const uint8_t *bytes, size_t len,
     uint8_t mode = EXEC_NONE;
 
 #ifndef HOST_TEST
-    if (psram_exec_available()) {
+    size_t pool_free = 0;
+    elf_sram_pool_stats(&pool_free, NULL, NULL);
+    if (text_span <= pool_free / 2u && elf_internal_headroom(shared_sram ? text_span : 0u)) {
+        text_ibus = iram_pool_alloc(text->p_memsz, MAX(text->p_align, 32u), &got_text_sz);
+        if (text_ibus) {
+            data_buf = elf_alloc_data(MAX(data->p_align, 32u), data_span);
+            if (data_buf) {
+                text_dbus = text_ibus;
+                word_only = true;
+                mode = EXEC_SRAM_PIE;
+            } else {
+                iram_pool_free(text_ibus, got_text_sz);
+                text_ibus = NULL;
+                got_text_sz = text_span;
+            }
+        }
+    }
+    if (!text_dbus && psram_exec_available()) {
         /* Adopt a large, text-dominated staging buffer rather than allocating a second code image. */
         if (adopt == bytes && text->p_filesz == text->p_memsz && text->p_filesz >= len - len / 4u &&
             text->p_filesz > APP_IRAM_SIZE && !(((uintptr_t)bytes + text->p_offset) & (MAX(text->p_align, 32u) - 1u))) {
@@ -524,9 +563,7 @@ static XIP_TEXT int elf_load_split_pie_alloc(const uint8_t *bytes, size_t len,
         }
         if (!text_dbus) text_dbus = psram_alloc_exec(text_span, MAX(text->p_align, 32u), &text_ibus);
         if (text_dbus) {
-            data_buf = kmemalign(MAX(data->p_align, 32u), data_span, MEM_PSRAM | MEM_ZERO);
-            if (!data_buf && data_span <= 16384u)
-                data_buf = kmemalign(MAX(data->p_align, 32u), data_span, MEM_INTERNAL | MEM_ZERO);
+            data_buf = elf_alloc_data(MAX(data->p_align, 32u), data_span);
             if (data_buf) {
                 mode = EXEC_PSRAM_PIE;
             } else {
@@ -543,8 +580,7 @@ static XIP_TEXT int elf_load_split_pie_alloc(const uint8_t *bytes, size_t len,
         size_t sram_got = 0;
         text_ibus = iram_pool_alloc(text->p_memsz, MAX(text->p_align, 32u), &sram_got);
         if (!text_ibus) { kfree(al); return -ENOMEM; }
-        data_buf = kmemalign(MAX(data->p_align, 32u), data_span, MEM_PSRAM | MEM_ZERO);
-        if (!data_buf) data_buf = kmemalign(MAX(data->p_align, 32u), data_span, MEM_INTERNAL | MEM_ZERO);
+        data_buf = elf_alloc_data(MAX(data->p_align, 32u), data_span);
         if (!data_buf) { iram_pool_free(text_ibus, sram_got); kfree(al); return -ENOMEM; }
         text_dbus = (uint8_t *)text_ibus;
         got_text_sz = sram_got;

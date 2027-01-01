@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <dyad/host.h>
 #include <string.h>
 #include <dyad/errno.h>
 #include <uapi/dyad/pm.h>
@@ -51,8 +52,8 @@ static void test_pm_abi_layout(void)
     assert(DYAD_PM_UNIT_COUNT == 24);
     assert(sizeof(struct dyad_pm_unit_state) == 32);
     assert(sizeof(struct dyad_pm_state) == 32 + 24 * 32);
-    assert(sizeof(struct dyad_pm_state) <= 1272); /* fits inside single host RPC frame */
-    printf("[PASS] PM ABI covers 24 ESP32-S3 peripheral clocks (%zu bytes <= 1272)\n", sizeof(struct dyad_pm_state));
+    assert(sizeof(struct dyad_pm_state) <= HOST_PAYLOAD_MAX); /* fits inside single host RPC frame */
+    printf("[PASS] PM ABI covers 24 ESP32-S3 peripheral clocks (%zu bytes <= %u)\n", sizeof(struct dyad_pm_state), HOST_PAYLOAD_MAX);
 }
 
 /* 3. NIST SP 800-90B RCT + APT health-test logic */

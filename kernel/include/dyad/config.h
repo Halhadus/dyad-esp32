@@ -3,7 +3,7 @@
 #define DYAD_CONFIG_H
 
 #define DYAD_NAME                "dyad"
-#define DYAD_VERSION             "1.0.0"
+#define DYAD_VERSION             "1.0.001"
 
 /* Logging defaults: 0=EMERG .. 6=INFO, 7=DEBUG, 8=TRACE, -1=OFF */
 #ifndef DYAD_LOG_LEVEL
@@ -89,7 +89,7 @@
 #define CONFIG_OCTAL_PSRAM 0
 #endif
 #ifndef CONFIG_PSRAM_FREQ_MHZ
-#define CONFIG_PSRAM_FREQ_MHZ 40
+#define CONFIG_PSRAM_FREQ_MHZ (CONFIG_OCTAL_PSRAM ? 40 : 80)
 #endif
 
 #ifndef CONFIG_VERIFIED_GDMA

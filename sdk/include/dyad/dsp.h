@@ -9,7 +9,7 @@ static inline uint32_t dyad_ccount(void)
 {
 #ifdef __xtensa__
     uint32_t c;
-    __asm__ volatile("rsr.ccount %0" : "=r"(c));
+    __asm__ volatile("rsr.ccount %0" : "=r"(c) :: "memory");
     return c;
 #else
     return 0;

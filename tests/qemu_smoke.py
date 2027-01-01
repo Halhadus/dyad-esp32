@@ -191,6 +191,16 @@ def main():
             assert dyadctl.download(wire, "/bin/uploaded.elf", received) == len(app)
             assert received.getvalue() == app
             print("[PASS] host upload and download preserve every ELF byte")
+            before = dyadctl.xfer(wire, dyadctl.HC_MEMINFO)[2]
+            for n in (0, 1, 511, 512, 513, 1535, 1536, 1537, 4095, 4096, 4097, 65537):
+                data = bytes((i ^ (i >> 8)) & 255 for i in range(n))
+                path = "/tmp/rpc-boundary"
+                assert dyadctl.upload(wire, io.BytesIO(data), path) == n
+                out = io.BytesIO()
+                assert dyadctl.download(wire, path, out) == n and out.getvalue() == data
+                dyadctl.xfer(wire, dyadctl.HC_FS_UNLINK, path.encode())
+            assert dyadctl.xfer(wire, dyadctl.HC_MEMINFO)[2] == before
+            print("[PASS] 12 host transfer boundaries preserve bytes and release heap")
             run_app(wire, b"/bin/uploaded.elf", 2)
             run_app(wire, b"/bin/arena-large.elf", 0)
             run_app(wire, b"/bin/arena-large.elf", 0)
@@ -268,12 +278,15 @@ def main():
             print("[PASS] runtime PM clock suspend/resume, active leases, policy and CPU governors")
             run_app(wire, b"/bin/checkpoint_probe.elf", 0)
             run_app(wire, b"/bin/smp_bench.elf", 0)
-            print("[PASS] application stack, local checkpoint and SMP threads")
+            print("[PASS] application stack, checkpoint and immediate SMP affinity")
             print("[PASS] AES-128 encrypt/decrypt and SHA-256 known-answer vectors")
             logs = bytearray()
             for _ in range(12):
                 logs.extend(dyadctl.xfer(wire, dyadctl.HC_LOG_READ)[2])
             assert b"hello from userspace!" in logs, logs
+            assert b"smp_bench: self-affinity PASS" in logs, logs
+            assert b"smp_bench: SRAM executable" in logs, logs
+            print("[PASS] small PIE selected internal SRAM automatically")
             print("[PASS] LittleFS upload, executable ELF, syscalls, region handles, exit and reaping")
             first = spawn(wire, b"/bin/preempt-a.elf")
             second = spawn(wire, b"/bin/preempt-b.elf")
@@ -286,6 +299,11 @@ def main():
             ends = [log.index(b"preempt " + tag + b" end") for tag in (b"a", b"b")]
             assert max(starts) < min(ends), (starts, ends)
             print("[PASS] timer preemption between two CPU-bound ELF processes pinned to CPU0")
+            for path in (b"/bin/dyad_bench.elf", b"/xip/dyad_bench.elf"):
+                run_app(wire, path, 0)
+                bench_log = b"".join(dyadctl.xfer(wire, dyadctl.HC_LOG_READ)[2] for _ in range(12))
+                assert b"PASS cpu " in bench_log and b"PASS cpu_max" in bench_log, bench_log
+            print("[PASS] PIE and flash XIP core benchmark with warmed median")
             if args.uart_echo:
                 run_app(wire, b"/bin/comm_demo.elf", 0)
                 uart_log = b"".join(dyadctl.xfer(wire, dyadctl.HC_LOG_READ)[2] for _ in range(12))

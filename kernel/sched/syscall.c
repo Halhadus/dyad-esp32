@@ -225,7 +225,11 @@ int syscall_dispatch(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3,
         break;
     }
     case SYS_gettid:            rc = current_thread() ? current_thread()->tid : 0; break;
-    case SYS_sched_setaffinity: rc = thread_set_affinity((int)a1, a2); break;
+    case SYS_sched_setaffinity:
+        rc = thread_set_affinity((int)a1, a2);
+        if (rc == 0 && current_thread() && (a1 == 0 || (int)a1 == current_thread()->tid) &&
+            !(current_thread()->cpumask & BIT(cpu_id()))) sched_yield();
+        break;
     case SYS_sched_setprio:     rc = thread_set_prio((int)a1, (int)a2); break;
     case SYS_sched_setpolicy:
         rc = thread_set_policy((int)a1, (enum sched_policy)a2, a3, a4, a5, (uint64_t)a6);

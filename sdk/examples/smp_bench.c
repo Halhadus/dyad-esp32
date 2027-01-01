@@ -11,8 +11,30 @@ static void worker(void *arg)
     worker_sum[idx] = acc;
 }
 
+static unsigned local_core(void)
+{
+    uint32_t prid;
+    __asm__ volatile("rsr.prid %0" : "=r"(prid) :: "memory");
+    return (prid >> 13) & 1u;
+}
+
 int main(void)
 {
+    for (unsigned i = 0; i < 8u; i++) {
+        unsigned target = local_core() ^ 1u;
+        if (dyad_syscall(SYS_sched_setaffinity, 0, 1u << target, 0, 0, 0, 0) < 0 ||
+            local_core() != target) {
+            dyad_klog(DYAD_LOG_ERR, "smp_bench: self-affinity migration failed");
+            return 4;
+        }
+    }
+    if (dyad_syscall(SYS_sched_setaffinity, 0, 3u, 0, 0, 0, 0) < 0) return 4;
+    dyad_klog(DYAD_LOG_INFO, "smp_bench: self-affinity PASS");
+    volatile uintptr_t pc = (uintptr_t)&main;
+    if (pc >= 0x40390000u && pc < 0x403a0000u)
+        dyad_klog(DYAD_LOG_INFO, "smp_bench: SRAM executable");
+    else if (pc >= 0x42080000u && pc < 0x42a00000u)
+        dyad_klog(DYAD_LOG_INFO, "smp_bench: PSRAM executable");
     struct dyad_thread_attr a0 = { .cpumask = 1u, .prio = 8, .stack_size = 4096 };
     struct dyad_thread_attr a1 = { .cpumask = 2u, .prio = 8, .stack_size = 4096 };
     int t0 = dyad_thread_create(worker, (void *)0, &a0);

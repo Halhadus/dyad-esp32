@@ -48,6 +48,7 @@ extern int  rom_Cache_WriteBack_Addr(uint32_t addr, uint32_t size);
 extern int  Cache_Invalidate_Addr(uint32_t addr, uint32_t size);
 extern void cache_sync_range(void *addr, size_t len, int flags);
 extern unsigned smp_online_count(void);
+extern void wdt_feed(void);
 
 static size_t mapped_size;
 static bool exec_ready;
@@ -141,28 +142,27 @@ static IRAM_ATTR void psram_command(uint8_t command, bool quad, uint32_t *id)
     arch_irq_restore(irq);
 }
 
-/* Multi-offset write-all-then-verify catches address-line aliasing and timing faults. */
+/* Test every word before attaching the heap. Write all pages before reading
+ * any back, so aliased addresses cannot pass. Both polarities cross the cache. */
 static XIP_TEXT bool psram_verify_data(size_t size, size_t *fail_off_out,
-                                        uint32_t *fail_got_out, uint32_t *fail_exp_out)
+                                       uint32_t *fail_got_out, uint32_t *fail_exp_out)
 {
-    /* No live allocations exist yet: write one complete cache line per page
-       and at the last line, using distinct patterns in two polarities. */
     for (unsigned pass = 0; pass < 2u; pass++) {
+        uint32_t pattern = pass ? 0xa55a3cc3u : 0x5aa5c33cu;
         for (size_t off = 0; off < size; off += 65536u) {
+            size_t span = MIN(size - off, 65536u);
             volatile uint32_t *slot = (volatile uint32_t *)(uintptr_t)(PSRAM_DADDR_BASE + off);
-            for (unsigned j = 0; j < 8u; j++) slot[j] = (0x5aa5c33cu ^ (uint32_t)off ^ (j * 0x1020304u)) ^ (pass ? UINT32_MAX : 0u);
-            rom_Cache_WriteBack_Addr(PSRAM_DADDR_BASE + off, 32u);
+            for (size_t j = 0; j < span / 4u; j++) slot[j] = pattern ^ (uint32_t)(off + j * 4u);
+            memw();
+            rom_Cache_WriteBack_Addr(PSRAM_DADDR_BASE + off, span);
+            wdt_feed();
         }
-        volatile uint32_t *last = (volatile uint32_t *)(uintptr_t)(PSRAM_DADDR_BASE + size - 32u);
-        for (unsigned j = 0; j < 8u; j++) last[j] = 0x87654321u ^ j ^ (pass ? UINT32_MAX : 0u);
-        rom_Cache_WriteBack_Addr(PSRAM_DADDR_BASE + size - 32u, 32u);
-        memw();
         for (size_t off = 0; off < size; off += 65536u) {
-            Cache_Invalidate_Addr(PSRAM_DADDR_BASE + off, 32u);
+            size_t span = MIN(size - off, 65536u);
+            Cache_Invalidate_Addr(PSRAM_DADDR_BASE + off, span);
             volatile uint32_t *slot = (volatile uint32_t *)(uintptr_t)(PSRAM_DADDR_BASE + off);
-            for (unsigned j = 0; j < 8u; j++) {
-                uint32_t exp = (0x5aa5c33cu ^ (uint32_t)off ^ (j * 0x1020304u)) ^ (pass ? UINT32_MAX : 0u);
-                uint32_t got = slot[j];
+            for (size_t j = 0; j < span / 4u; j++) {
+                uint32_t exp = pattern ^ (uint32_t)(off + j * 4u), got = slot[j];
                 if (got != exp) {
                     if (fail_off_out) *fail_off_out = off + j * 4u;
                     if (fail_got_out) *fail_got_out = got;
@@ -170,16 +170,7 @@ static XIP_TEXT bool psram_verify_data(size_t size, size_t *fail_off_out,
                     return false;
                 }
             }
-        }
-        Cache_Invalidate_Addr(PSRAM_DADDR_BASE + size - 32u, 32u);
-        for (unsigned j = 0; j < 8u; j++) {
-            uint32_t exp = 0x87654321u ^ j ^ (pass ? UINT32_MAX : 0u), got = last[j];
-            if (got != exp) {
-                if (fail_off_out) *fail_off_out = size - 32u + j * 4u;
-                if (fail_got_out) *fail_got_out = got;
-                if (fail_exp_out) *fail_exp_out = exp;
-                return false;
-            }
+            wdt_feed();
         }
     }
     return true;
@@ -244,9 +235,6 @@ static IRAM_ATTR void psram_unmap_mmu(uint32_t pages)
 
 #ifndef CONFIG_OCTAL_PSRAM
 #define CONFIG_OCTAL_PSRAM 0
-#endif
-#ifndef CONFIG_PSRAM_FREQ_MHZ
-#define CONFIG_PSRAM_FREQ_MHZ 40
 #endif
 
 static IRAM_ATTR int psram_init_hw(uint32_t *id_out, size_t *size_out, uint32_t *freq_out)
@@ -381,6 +369,10 @@ static IRAM_ATTR int psram_init_hw(uint32_t *id_out, size_t *size_out, uint32_t 
         }
 
         if (psram_verify_data(size, &fail_off, &fail_got, &fail_exp)) {
+            if (ibus_mapped && !psram_verify_exec() && fi + 1u < nfreqs) {
+                klog_warn("mm", "PSRAM instruction fetch failed at %u MHz, stepping down", (unsigned)mhz);
+                continue;
+            }
             chosen_mhz = mhz;
             break;
         }
@@ -469,6 +461,7 @@ static IRAM_ATTR int psram_init_octal_hw(uint32_t *id_out, size_t *size_out, uin
         arch_irq_restore(irq);
         if (r != 0) break;
         if (psram_verify_data(size, NULL, NULL, NULL)) {
+            if (ibus_mapped && !psram_verify_exec() && fi + 1u < nfreqs) continue;
             chosen_mhz = mhz;
             break;
         }

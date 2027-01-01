@@ -8,7 +8,7 @@
  * [0xA5, 0x5A, cmd, flags, len_le16, payload..., crc16_le] */
 #define HOST_MAGIC0 0xA5u
 #define HOST_MAGIC1 0x5Au
-#define HOST_FRAME_MAX 1280u
+#define HOST_FRAME_MAX 1548u
 #define HOST_PAYLOAD_MAX (HOST_FRAME_MAX - 8u)
 
 enum host_cmd {

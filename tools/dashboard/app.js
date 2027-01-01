@@ -25,7 +25,7 @@ function consume() {
         if (buffer[start + 1] !== 0x5a) { offset++; continue; }
         if (start + 6 > buffer.length) break;
         const len = buffer[start + 4] | buffer[start + 5] << 8;
-        if (len > 1272) { offset++; continue; }
+        if (len > 1540) { offset++; continue; }
         const end = start + len + 8;
         if (end > buffer.length) break;
         const packet = buffer.subarray(start, end);
@@ -60,7 +60,7 @@ async function readLoop() {
 function command(command, payload = new Uint8Array()) {
     const run = async () => {
         if (!writer || !reader) throw new Error("Connect a board first.");
-        if (payload.length > 1272) throw new Error("Command too large");
+        if (payload.length > 1540) throw new Error("Command too large");
         const packet = new Uint8Array(payload.length+8);
         packet.set([0xa5,0x5a,command,0,payload.length&255,payload.length>>8]); packet.set(payload,6);
         const sum = crc(packet.subarray(0,packet.length-2)); packet[packet.length-2]=sum&255; packet[packet.length-1]=sum>>8;

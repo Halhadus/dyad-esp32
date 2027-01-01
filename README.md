@@ -1,6 +1,6 @@
 # Dyad (`dyad-esp32`)
 
-**Version:** `1.0.0` · **Target:** ESP32-S3 (dual-core Xtensa LX7) · **License:** GPL-3.0-or-later
+**Version:** `1.0.001` · **Target:** ESP32-S3 (dual-core Xtensa LX7) · **License:** GPL-3.0-or-later
 
 Dyad is a standalone, freestanding C11 bare-metal kernel for a single ESP32-S3 device. It includes a signed first-stage bootloader (`stage0`), a dual-core SMP scheduler, custom syscall ABI, virtual filesystem (LittleFS + `/dev` + `/proc`), hardware driver suite, diagnostic and tracing infrastructure, the `dyadsh` interactive shell, and a freestanding C SDK for static ELF32 userspace applications.
 
