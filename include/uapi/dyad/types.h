@@ -125,7 +125,7 @@ struct dyad_statfs {
     uint32_t f_blocks;
     uint32_t f_bfree;
     uint32_t f_files;
-    uint32_t f_type;      /* 'L','F','S' = littlefs, 'D'=devfs, 'P'=procfs */
+    uint32_t f_type;      /* 'L','F','S' = littlefs, 'D'=devfs, 'P'=procfs, 'XIP'=flash XIP */
 };
 
 /* --------------------------------------------------------------- poll */
@@ -146,6 +146,7 @@ struct dyad_pollfd { int32_t fd; int16_t events; int16_t revents; };
 #define DYAD_MAP_NODE_LOCAL 0x0100
 #define DYAD_MAP_INTERNAL   0x0400   /* internal SRAM (fast, DMA capable)    */
 #define DYAD_MAP_DMA        0x0800   /* DMA capable, 4-byte aligned          */
+#define DYAD_MAP_PSRAM      0x1000   /* external RAM; fail if unavailable    */
 #define DYAD_MAP_PINNED     0x2000   /* pinned for DMA / non-relocatable     */
 /* Explicit process-owned memory region handles */
 #define DYAD_REGION_INTERNAL 0x01u
@@ -213,7 +214,7 @@ struct dyad_meminfo {
 
 struct dyad_sysinfo {
     char     kernel[16];    /* "dyad" */
-    char     version[16];   /* "0.9.012" */
+    char     version[16];   /* "1.0.0" */
     char     build[32];     /* build info */
     uint8_t  cpus;          /* 2 */
     uint8_t  secure;        /* bit0 secure boot, bit1 flash enc */

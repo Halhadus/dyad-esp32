@@ -164,6 +164,9 @@ _trap_common:
     wsr.excsave7 a1
     rsr.ps  a0
     bbsi    a0, 5, .Luse_kernel_stack
+    movi    a0, proc_fixed_stacks_reserved
+    l8ui    a0, a0, 0
+    beqz    a0, .Ltrap_stack_selected
     movi    a0, _user_stack_base
     bltu    a1, a0, .Ltrap_stack_selected
     movi    a0, _user_stack_limit

@@ -35,18 +35,6 @@ bool user_ptr_valid(const void *ptr, size_t size, bool write)
     if (p->protected)
         return range_in(addr, size, (uintptr_t)proc_protected_data(p->arena),
                         proc_static_size(p) + proc_user_stack_size(p));
-    if (p->user_stack) {
-        uintptr_t dram = APP_DRAM + (uintptr_t)p->arena * APP_DRAM_SIZE;
-        if (range_in(addr, size, dram, proc_static_size(p))) return true;
-        if (range_in(addr, size, (uintptr_t)p->user_stack, proc_user_stack_size(p))) return true;
-        if (!write && p->image_base && range_in(addr, size, (uintptr_t)p->image_base, proc_iram_size(p)))
-            return true;
-        for (unsigned i = 0; i < PROC_MAPS; i++) {
-            if (p->maps[i].base && range_in(addr, size, (uintptr_t)p->maps[i].base, p->maps[i].size))
-                return true;
-        }
-        return false;
-    }
     return true;
 }
 
@@ -208,7 +196,7 @@ int syscall_dispatch(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3,
         }
         if (!a1 || (ta.cpumask && !(ta.cpumask & ((1u << smp_online_count()) - 1u))) ||
             ta.prio > DYAD_PRIO_MAX) { rc = -EINVAL; break; }
-        if (cur_p->image_base && !range_in(a1, 1, (uintptr_t)cur_p->image_base, proc_iram_size(cur_p))) {
+        if (proc_exec_base(cur_p) && !range_in(a1, 1, (uintptr_t)proc_exec_base(cur_p), proc_iram_size(cur_p))) {
             rc = -EFAULT;
             break;
         }
@@ -283,6 +271,8 @@ int syscall_dispatch(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3,
     case SYS_mmap: {
         uint32_t flags = a4;
         uint32_t gf = MEM_KERNEL | MEM_ZERO;
+        if ((flags & DYAD_MAP_PSRAM) && (flags & (DYAD_MAP_INTERNAL | DYAD_MAP_DMA | DYAD_MAP_PINNED))) { rc = -EINVAL; break; }
+        if (flags & DYAD_MAP_PSRAM) gf |= MEM_PSRAM;
         if (flags & DYAD_MAP_INTERNAL) gf |= MEM_INTERNAL;
         if (flags & DYAD_MAP_DMA) gf |= MEM_DMA;
         if (!a2) { rc = -EINVAL; break; }
@@ -308,7 +298,10 @@ int syscall_dispatch(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3,
         }
         spin_unlock_irqrestore(&cur_p->lock, pf);
         if (slot < 0) { rc = slot; break; }
-        void *base = (flags & DYAD_MAP_DMA) ? kmemalign(32u, a2, gf) : kmalloc(a2, gf);
+        void *base = NULL;
+        if (!(flags & (DYAD_MAP_INTERNAL | DYAD_MAP_DMA | DYAD_MAP_PSRAM | DYAD_MAP_PINNED)) && a2 >= 16384u)
+            base = kmalloc(a2, gf | MEM_PSRAM);
+        if (!base) base = (flags & DYAD_MAP_DMA) ? kmemalign(32u, a2, gf) : kmalloc(a2, gf);
         if (!base) {
             pf = spin_lock_irqsave(&cur_p->lock);
             cur_p->maps[slot].size = 0;
@@ -369,13 +362,12 @@ int syscall_dispatch(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3,
             break;
         }
         if (!cur_p->brk_cur) {
-            if (cur_p->brk_allocating || a1 > 65536u) {
+            if (cur_p->brk_allocating || a1 > INT32_MAX - 4095u) {
                 rc = cur_p->brk_allocating ? -EAGAIN : -ENOMEM;
                 spin_unlock_irqrestore(&cur_p->lock, pf);
                 break;
             }
             size_t want = (a1 < 4096u) ? 4096u : (size_t)ALIGN_UP(a1, 4096u);
-            if (want > 65536u) { spin_unlock_irqrestore(&cur_p->lock, pf); rc = -ENOMEM; break; }
             uint32_t limit = cur_p->mem_quota ? MIN(cur_p->mem_quota, INT32_MAX) : INT32_MAX;
             if (want > limit || cur_p->mem_used > limit - want) {
                 spin_unlock_irqrestore(&cur_p->lock, pf); rc = -ENOMEM; break;
@@ -401,7 +393,8 @@ int syscall_dispatch(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3,
                 rc = -ENOMEM;
                 break;
             }
-            void *base = kmalloc(want, MEM_KERNEL | MEM_ZERO);
+            void *base = want >= 16384u ? kmalloc(want, MEM_PSRAM | MEM_KERNEL | MEM_ZERO) : NULL;
+            if (!base) base = kmalloc(want, MEM_KERNEL | MEM_ZERO);
             if (!base) {
                 pf = spin_lock_irqsave(&cur_p->lock);
                 cur_p->maps[slot].size = 0;
@@ -447,7 +440,26 @@ int syscall_dispatch(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3,
         rc = copy_to_user((void *)a1, &mi, sizeof(mi));
         break;
     }
-    case SYS_region_create:  rc = region_create(cur_p->pid, a1, a2); break;
+    case SYS_region_create: {
+        if (!a1) { rc = -EINVAL; break; }
+        uint32_t pf = spin_lock_irqsave(&cur_p->lock);
+        uint32_t limit = cur_p->mem_quota ? MIN(cur_p->mem_quota, INT32_MAX) : INT32_MAX;
+        if (a1 > limit || cur_p->mem_used > limit - a1 || !rgroup_reserve_mem(cur_p->rgroup_id, a1)) {
+            spin_unlock_irqrestore(&cur_p->lock, pf);
+            rc = -ENOMEM;
+            break;
+        }
+        cur_p->mem_used += a1;
+        spin_unlock_irqrestore(&cur_p->lock, pf);
+        rc = region_create(cur_p->pid, a1, a2);
+        if (rc < 0) {
+            pf = spin_lock_irqsave(&cur_p->lock);
+            cur_p->mem_used -= a1;
+            spin_unlock_irqrestore(&cur_p->lock, pf);
+            rgroup_charge_mem(cur_p->rgroup_id, -(ssize_t)a1);
+        }
+        break;
+    }
     case SYS_region_read:
         rc = user_ptr_valid((void *)a3, a4, true)
             ? region_read(cur_p->pid, a1, a2, (void *)a3, a4) : -EFAULT;
@@ -456,7 +468,17 @@ int syscall_dispatch(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3,
         rc = user_ptr_valid((const void *)a3, a4, false)
             ? region_write(cur_p->pid, a1, a2, (const void *)a3, a4) : -EFAULT;
         break;
-    case SYS_region_destroy: rc = region_destroy(cur_p->pid, a1); break;
+    case SYS_region_destroy: {
+        size_t bytes = 0;
+        rc = region_destroy_sized(cur_p->pid, a1, &bytes);
+        if (rc == 0) {
+            uint32_t pf = spin_lock_irqsave(&cur_p->lock);
+            cur_p->mem_used = cur_p->mem_used >= bytes ? cur_p->mem_used - bytes : 0;
+            spin_unlock_irqrestore(&cur_p->lock, pf);
+            rgroup_charge_mem(cur_p->rgroup_id, -(ssize_t)bytes);
+        }
+        break;
+    }
     case SYS_region_info: {
         struct dyad_region_info ri;
         if (!a2) { rc = -EINVAL; break; }

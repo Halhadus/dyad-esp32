@@ -3,6 +3,18 @@
 All notable changes to `dyad-esp32` are documented in this file.
 Versioning follows the `xx.x.xxx` scheme described in [docs/versioning.md](docs/versioning.md).
 
+## [1.0.0] - 2027-01-01
+
+- Make split-bus Xtensa PIE the default SDK linker profile. Load RX/RW segments dynamically into executable PSRAM and data memory, with an aligned internal 64 KiB SRAM code pool as fallback. Validate ELF headers, segment bounds/alignment, supported dynamic tags and relative relocations.
+- Map PSRAM at symmetric instruction/data bus addresses; verify data across mapped pages and instruction fetch at boot. Prefer 40 MHz on Quad PSRAM, with a 20 MHz fallback; retain the explicit frequency override. Keep D-cache writeback and I-cache invalidation at executable publication and release.
+- Adopt suitable large ELF staging allocations directly as executable backing, avoiding a second code copy; track image ownership and account loaded images in process/rgroup memory usage. Prefer PSRAM for larger ordinary user allocations and remove the fixed 64 KiB initial brk size ceiling. Add explicit PSRAM mmap placement and include region handles in quota accounting.
+- Remove fixed-address normal ELF loading and its reserved DRAM. World 1 isolation remains an explicit build option (off by default); reclaim its inactive 32 KiB DRAM and share the 64 KiB I/D SRAM alias with the internal/DMA allocator when PMS permits.
+- Correct allocator capability matching, DMA external-memory eligibility and receive cache synchronization. Stage raw ROM flash reads into internal SRAM for PSRAM or unaligned destinations. Reject cached cyclic RX without a descriptor ownership protocol.
+- Add authenticated flash-backed executable storage in the existing kernel image. Build static XIP ELF applications, expose them read-only under `/xip`, execute RX and read-only data directly through the shared MMU, and lease exact 32-byte-aligned writable SRAM ranges within the 63 KiB reclaimed DRAM region. Include stateless and >64 KiB stateful examples; retain dynamic PIE for arbitrary mutable application data and multiple instances.
+- Publish signed images atomically even when the tool workspace and destination are on separate filesystems.
+- Use the same firmware for the board and QEMU, recognize exact emulated PSRAM model IDs through the normal capacity and execution probes, and rebuild objects when configuration changes. Secure Boot remains controlled by hardware eFuse state.
+- Expose PSRAM frequency, executable allocation counts, SRAM pool and flash XIP catalog status; add large PIE, fixed-address ELF rejection, malformed relocation and QEMU application lifecycle tests.
+
 ## [0.9.012] - 2026-12-31
 
 - Allow ELF applications to reserve one to four consecutive SRAM arenas with the SDK `APP_SLOTS` option, up to 64 KiB IRAM and 16 KiB static DRAM; protected apps reserve 1 KiB for vectors and gain up to 16 KiB user stack.

@@ -4,6 +4,7 @@
 #include <dyad/kernel.h>
 #include <dyad/mm.h>
 #include <dyad/proc.h>
+#include "../kernel/sched/elf.c"
 
 static uint8_t pool[4096] __aligned(16);
 static uint8_t image[128] __aligned(16);
@@ -24,13 +25,13 @@ int main(void)
     put32(52, 1); put32(56, 84); put32(68, 8); put32(72, 16); put32(76, 5);
     memset(image + 84, 0x5a, 8);
     void *entry = NULL, *base = NULL; size_t size = 0;
-    assert(elf_load_memory(image, sizeof(image), &entry, &base, &size) == 0);
-    assert(entry == (uint8_t *)base + 4 && ((uint8_t *)base)[7] == 0x5a && ((uint8_t *)base)[8] == 0);
-    kfree(base);
-    put32(28, UINT32_MAX); assert(elf_load_memory(image, sizeof(image), &entry, &base, &size) == -ENOEXEC);
-    put32(28, 52); put32(68, 17); assert(elf_load_memory(image, sizeof(image), &entry, &base, &size) == -ENOEXEC);
-    put32(68, 8); put32(24, 16); assert(elf_load_memory(image, sizeof(image), &entry, &base, &size) == -ENOEXEC);
-    put32(24, 4); put32(60, UINT32_MAX - 2); assert(elf_load_memory(image, sizeof(image), &entry, &base, &size) == -ENOEXEC);
-    puts("[PASS] ELF32 load parser, entry, bounds, overflow, zero filling (non-executable native memory)");
+    struct elf_alloc *al = NULL;
+    assert(elf_load_internal(image, sizeof(image), &entry, &base, &size, false, &al, NULL, NULL) == -ENOEXEC);
+    assert(!al && !base && !entry);
+    put32(28, UINT32_MAX); assert(elf_load_internal(image, sizeof(image), &entry, &base, &size, false, &al, NULL, NULL) == -ENOEXEC);
+    put32(28, 52); put32(68, 17); assert(elf_load_internal(image, sizeof(image), &entry, &base, &size, false, &al, NULL, NULL) == -ENOEXEC);
+    put32(68, 8); put32(24, 16); assert(elf_load_internal(image, sizeof(image), &entry, &base, &size, false, &al, NULL, NULL) == -ENOEXEC);
+    put32(24, 4); put32(60, UINT32_MAX - 2); assert(elf_load_internal(image, sizeof(image), &entry, &base, &size, false, &al, NULL, NULL) == -ENOEXEC);
+    puts("[PASS] ELF32 rejects fixed normal executables and malformed headers");
     return 0;
 }

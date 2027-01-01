@@ -61,6 +61,6 @@ Dyad targets the ESP32-S3 SoC (specifically ESP32-S3FH4R2: dual-core LX7, 4 MiB 
 - Higher-level network stacks, wireless authentication daemons, and application-specific protocols run in userspace.
 - Features absent from ESP32-S3 silicon are out of scope: FP64 hardware FPU, Bluetooth Classic, 5 GHz Wi-Fi, CAN FD, native analog DAC, USB High-Speed (480 Mbps), native Ethernet MAC, APLL, dedicated GPU/NPU, and a full virtual-memory MMU.
 - Wi-Fi 802.11 and Bluetooth LE MAC/PHY operation require external RF firmware and a registered backend via `DYAD_RADIO_LOAD_FW`, `radio_register_backend()`, and `wl_register_ops()`. Without an active backend, `tx_rx_ready` remains `0` and over-the-air TX returns `-EOPNOTSUPP`.
-- `CONFIG_WORLD1` defaults to `1`; `arch_world_init()` verifies PMS/WCL register readback and rolls back cleanly (`-ENODEV`) when PMS registers are unavailable.
+- World 1 defaults off (`CONFIG_WORLD1=0`); enable with `./dyad build EXTRA_CFLAGS=-DCONFIG_WORLD1=1`. `arch_world_init()` verifies PMS/WCL register readback and rolls back cleanly (`-ENODEV`) when PMS registers are unavailable.
 - AES-GCM uses hardware AES-CTR block acceleration paired with software GHASH.
 - Physical ESP32-S3FH4R2 hardware verification items: GDMA transfer timing, USB Host enumeration with physical FS/LS devices, I2S continuous streaming, LCD/CAM signal timing, Octal PSRAM (on S3R8/S3R16 variants), deep-sleep current draw, and World 1 PMS enforcement.

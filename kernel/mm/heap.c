@@ -29,7 +29,7 @@ struct heap_region {
     bool active;
 };
 
-static struct heap_region regions[4];
+static struct heap_region regions[6];
 static int nregions = 0;
 static uint32_t invalid_frees = 0;
 static uint32_t double_frees = 0;
@@ -121,7 +121,7 @@ void heap_add_region(void *start, size_t size, uint32_t caps)
 
 static bool caps_match(uint32_t rcaps, uint32_t flags)
 {
-    uint32_t required = flags & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM);
+    uint32_t required = flags & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM | MEM_IRAM | MEM_RTC);
     return (rcaps & required) == required;
 }
 
@@ -149,13 +149,13 @@ void *kmalloc(size_t size, uint32_t flags)
     if (g_fi_oom_hook && g_fi_oom_hook()) return NULL;
 #endif
     size = ALIGN_UP(size, 16);
-    if (size <= 256 && !(flags & (MEM_DMA | MEM_PSRAM))) {
+    if (size <= 256 && !(flags & (MEM_DMA | MEM_PSRAM | MEM_IRAM | MEM_RTC))) {
         void *sp = slab_alloc(size, flags);
         if (sp) return sp;
     }
 
     uint32_t f = spin_lock_irqsave(&heap_lock);
-    bool prefer_internal = !(flags & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM));
+    bool prefer_internal = !(flags & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM | MEM_IRAM | MEM_RTC));
     for (int pass = 0; pass < (prefer_internal ? 2 : 1); pass++) {
         for (int i = 0; i < nregions; i++) {
             struct heap_region *r = &regions[i];
@@ -206,7 +206,7 @@ void *kmemalign(size_t align, size_t size, uint32_t flags)
     if (align <= 16) return kmalloc(size, flags);
     size = ALIGN_UP(size, 16);
     uint32_t f = spin_lock_irqsave(&heap_lock);
-    bool prefer_internal = !(flags & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM));
+    bool prefer_internal = !(flags & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM | MEM_IRAM | MEM_RTC));
     for (int pass = 0; pass < (prefer_internal ? 2 : 1); pass++) {
         for (int i = 0; i < nregions; i++) {
             struct heap_region *r = &regions[i];
@@ -380,7 +380,7 @@ void *krealloc(void *ptr, size_t size, uint32_t flags)
         }
         old = b->size;
         old_caps = b->caps;
-        if (req <= b->size && !(flags & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM))) {
+        if (req <= b->size && !(flags & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM | MEM_IRAM | MEM_RTC))) {
             if (b->size - req >= sizeof(struct blk_hdr) + 32) {
                 struct blk_hdr *nb = (struct blk_hdr *)((uint8_t *)(b + 1) + req);
                 nb->magic = BLK_MAGIC;
@@ -408,8 +408,8 @@ void *krealloc(void *ptr, size_t size, uint32_t flags)
     }
 
     uint32_t nflags = flags;
-    if (!(nflags & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM)))
-        nflags |= (old_caps & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM));
+    if (!(nflags & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM | MEM_IRAM | MEM_RTC)))
+        nflags |= (old_caps & (MEM_INTERNAL | MEM_DMA | MEM_PSRAM | MEM_IRAM | MEM_RTC));
     void *np = kmalloc(size, nflags);
     if (!np) return NULL;
     size_t cp = MIN(old, size);

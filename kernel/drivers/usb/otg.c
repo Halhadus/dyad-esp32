@@ -56,7 +56,7 @@ static const uint8_t cfg_vendor[] = {
 static tusb_desc_device_t descriptor = {
     .bLength = sizeof(tusb_desc_device_t), .bDescriptorType = TUSB_DESC_DEVICE,
     .bcdUSB = 0x0200, .bMaxPacketSize0 = CFG_TUD_ENDPOINT0_SIZE,
-    .idVendor = DYAD_USB_VID, .bcdDevice = 0x0900,
+    .idVendor = DYAD_USB_VID, .bcdDevice = 0x0100,
     .iManufacturer = 1, .iProduct = 2, .bNumConfigurations = 1,
 };
 

@@ -1,8 +1,10 @@
+.DEFAULT_GOAL := all
 CROSS ?= xtensa-esp32s3-elf-
 CC    := $(CROSS)gcc
 AS    := $(CROSS)as
 LD    := $(CROSS)ld
 AR    := $(CROSS)ar
+NM := $(CROSS)nm
 OBJCOPY := $(CROSS)objcopy
 SIZE  := $(CROSS)size
 
@@ -28,7 +30,7 @@ C_SRCS := \
 	drivers/ulp.c drivers/radio.c drivers/wifi_ble_abi.c drivers/media_fw.c drivers/gdma.c drivers/brownout.c drivers/i2c_int.c drivers/button.c drivers/rtc.c \
 	drivers/adc.c drivers/pwm.c drivers/pulse.c drivers/comm.c \
 	drivers/rmt.c drivers/audio.c drivers/can.c drivers/sdmmc.c drivers/lcd_cam.c \
-	fs/vfs.c fs/block.c fs/gpt_fat.c fs/devfs.c fs/procfs.c fs/lfs_port.c \
+	fs/vfs.c fs/xipfs.c fs/block.c fs/gpt_fat.c fs/devfs.c fs/procfs.c fs/lfs_port.c \
 	fs/littlefs/lfs.c fs/littlefs/lfs_util.c \
 	host/host.c host/shell.c
 
@@ -44,7 +46,20 @@ BUILD := ../build
 TARGET_ELF := $(BUILD)/dyad-kernel.elf
 TARGET_BIN := $(BUILD)/dyad-kernel.bin
 
-.PHONY: all clean
+.PHONY: all clean FORCE
+PYTHON ?= python3
+XIP_APPS ?= hello xip_demo dyad_bench crypto_test region_probe
+XIP_OBJS := $(addprefix $(BUILD)/apps/xip-,$(addsuffix .o,$(XIP_APPS)))
+XIP_ARGS := $(foreach app,$(XIP_APPS),--app $(app).elf=$(BUILD)/apps/xip-$(app).o)
+
+# Recompile when a build profile or toolchain changes, not only after distclean.
+$(BUILD)/kernel-build-profile: FORCE | $(BUILD)
+	@printf '%s\n' '$(CROSS) $(CFLAGS) $(ASFLAGS)' > $@.tmp
+	@cmp -s $@.tmp $@ || mv $@.tmp $@
+	@rm -f $@.tmp
+
+$(OBJS): $(BUILD)/kernel-build-profile
+
 all: $(TARGET_ELF) $(TARGET_BIN)
 
 $(BUILD):
@@ -65,8 +80,23 @@ drivers/button.o \
 drivers/gpio.o drivers/gpio_adv.o \
 drivers/led.o: CFLAGS += -mno-longcalls
 
-$(TARGET_ELF): $(OBJS) ld/kernel.ld ld/rom.ld | $(BUILD)
-	$(LD) $(LDFLAGS) -Map=$(@:.elf=.map) -o $@ $(OBJS) $(LIBGCC)
+$(BUILD)/kernel-xip-profile: FORCE | $(BUILD)
+	@printf '%s\n' '$(XIP_APPS)' > $@.tmp
+	@cmp -s $@.tmp $@ || mv $@.tmp $@
+	@rm -f $@.tmp
+
+$(BUILD)/kernel-prelink.elf: $(OBJS) ld/kernel.ld ld/rom.ld | $(BUILD)
+	$(LD) $(LDFLAGS) -o $@ $(OBJS) $(LIBGCC)
+
+$(BUILD)/xip-catalog.bin: $(BUILD)/kernel-prelink.elf $(XIP_OBJS) $(BUILD)/kernel-xip-profile $(BUILD)/apps/crt0_static.o $(BUILD)/apps/libdyad_static.a ../sdk/app_xip.ld ../tools/xip_catalog.py
+	$(PYTHON) ../tools/xip_catalog.py --nm $(NM) --ld $(LD) --kernel $< --script ../sdk/app_xip.ld --crt $(BUILD)/apps/crt0_static.o --lib $(BUILD)/apps/libdyad_static.a --output $@ $(XIP_ARGS)
+
+$(BUILD)/xip-catalog.o: $(BUILD)/xip-catalog.bin
+	$(OBJCOPY) -I binary -O elf32-xtensa-le -B xtensa --rename-section .data=.xip.catalog,alloc,load,readonly,data,contents $< $@
+
+$(TARGET_ELF): $(OBJS) ld/kernel.ld ld/rom.ld $(BUILD)/xip-catalog.o | $(BUILD)
+	$(LD) $(LDFLAGS) -Map=$(@:.elf=.map) -o $@ $(OBJS) $(BUILD)/xip-catalog.o $(LIBGCC)
+	@test "$$($(NM) $(BUILD)/kernel-prelink.elf | awk '/ _xip_catalog_start$$/ {print $$1}')" = "$$($(NM) $@ | awk '/ _xip_catalog_start$$/ {print $$1}')"
 	$(SIZE) $@
 
 $(TARGET_BIN): $(TARGET_ELF)
@@ -75,4 +105,4 @@ $(TARGET_BIN): $(TARGET_ELF)
 -include $(C_SRCS:.c=.d)
 
 clean:
-	rm -f $(OBJS) $(C_SRCS:.c=.d) $(TARGET_ELF) $(TARGET_BIN) $(BUILD)/dyad-kernel.map
+	rm -f $(OBJS) $(C_SRCS:.c=.d) $(TARGET_ELF) $(TARGET_BIN) $(BUILD)/dyad-kernel.map $(BUILD)/kernel-prelink.elf $(BUILD)/xip-catalog.bin $(BUILD)/xip-catalog.o $(BUILD)/kernel-build-profile $(BUILD)/kernel-xip-profile

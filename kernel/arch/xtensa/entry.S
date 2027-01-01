@@ -79,3 +79,25 @@ _ap_start:
 .Lap_hang:
     waiti   15
     j       .Lap_hang
+
+    /* Probe copied to PSRAM; call0 preserves a3 as the windowed return address. */
+    .section .iram1.text, "ax"
+    .align 4
+    .global psram_probe_stub_start, psram_probe_stub_end
+psram_probe_stub_start:
+    movi    a2, 90
+    ret
+    .align 4
+psram_probe_stub_end:
+    .global psram_probe_call, psram_probe_fail
+    .type psram_probe_call, @function
+psram_probe_call:
+    entry   a1, 32
+    mov     a3, a0
+    callx0  a2
+    mov     a0, a3
+    retw
+psram_probe_fail:
+    movi    a2, -1
+    mov     a0, a3
+    retw

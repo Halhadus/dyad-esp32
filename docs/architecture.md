@@ -18,11 +18,13 @@ Dyad is a standalone dual-core SMP kernel targeting the ESP32-S3 (Xtensa LX7). F
 
 ## Memory Management
 
-- Internal DRAM heap (`0x3fcb0000..0x3fcd8000`) plus slab allocator for fixed-size kernel objects (`{32, 32, 32, 8}` pools).
-- Optional external PSRAM (`psram_init`) for larger allocations and userspace process memory.
+- Internal DRAM heap (`0x3fcb0000..0x3fcd8000` plus reclaimed region 1 `0x3fce0000..0x3fcefc00` minus linked XIP writable data) and slab allocator for fixed-size kernel objects (`{32, 32, 32, 8}` pools). Unused World 1 DRAM (32 KiB) is reclaimed when isolation is unavailable; the app IRAM alias (64 KiB) can join the shared heap automatically when World 1 and PMS text protection are inactive.
+- Optional external PSRAM (`psram_init`) mapped symmetrically on D-bus (`0x3c080000`) and I-bus (`0x42080000`) with configurable clock negotiation (`CONFIG_PSRAM_FREQ_MHZ`, default `40` MHz with step-down to `20` MHz) and boot-time I-bus execution verification.
+- Authenticated static XIP ELF catalog in kernel DROM, with direct instruction fetch from the symmetric IROM alias, read-only VFS exposure, and exclusive SRAM leases for writable statics.
+- Dynamic split-bus PIE loader (`elf.c`) relocating `R_XTENSA_RELATIVE` executables into PSRAM (arbitrary size bounded by free memory) or falling back to a 64 KiB coalescing internal SRAM pool when PSRAM is absent; Optional World 1 protected apps retain strict fixed PMS/WCL SRAM arenas (`sdk/app_world1.ld`).
 - Memory zones (`internal`, `psram`, `dma`, `iram`, `rtc`) with configurable min/low/high watermarks, reservations, pressure tracking, DMA buffer pinning, optional leak tracking, RLE compressed pool (`zpool`), and immutable block deduplication.
 - Process-owned local memory regions (`SYS_region_*`).
-- External memory MMU and cache maintenance helpers (`cache_sync_range`, flash suspend/resume hooks).
+- External memory MMU and I/D-cache maintenance (`cache_sync_range`, flash suspend/resume hooks).
 
 ## Synchronization & Local IPC
 

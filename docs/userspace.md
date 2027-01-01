@@ -4,6 +4,9 @@ Dyad loads freestanding ELF32 (`EM_XTENSA = 94`) executables stored in LittleFS 
 
 ## Execution Model
 
+- Immutable flash XIP applications under `/xip` execute from the signed kernel image without code allocation; use the static XIP linker profile for these and the default PIE profile for general applications.
+- Normal applications link with `sdk/app.ld` as Harvard split-bus relocatable PIE executables (`-fPIC -pie --no-dynamic-linker`), with RX at `0x42000000` and RW/`.rodata`/`.bss` at `0x3c000000`. The kernel relocates them dynamically into PSRAM I/D-bus (removing the 16 KiB/64 KiB SRAM arena cap) or an aligned 64 KiB internal SRAM fallback pool when PSRAM execution is unavailable. Executable size is limited by actual backing memory and process quota, not a fixed per-app slot.
+- World 1 protected applications (`DYAD_SPAWN_PROTECTED`) link explicitly with `sdk/app_world1.ld` to match fixed PMS/WCL internal SRAM split boundaries. World 1 is disabled by default; build with `EXTRA_CFLAGS=-DCONFIG_WORLD1=1` to enable it. Normal applications use PIE or the authenticated XIP catalog; fixed-address normal ELFs are not supported.
 - Programs run on either Core 0 or Core 1 as scheduled threads within a process context.
 - Processes own their file descriptors, heap (`brk` / `mmap`), local memory regions (`SYS_region_*`), and threads (`SYS_thread_create`, `SYS_thread_join`).
 - Standard entry is provided by `sdk/crt0.S`, which invokes `main(int argc, char **argv)` and forwards the return value to `SYS_exit`.
@@ -14,7 +17,9 @@ Dyad loads freestanding ELF32 (`EM_XTENSA = 94`) executables stored in LittleFS 
 
 Built automatically into `build/apps/` and packed into `rootfs.bin`:
 
-- `hello.elf`, `protected-hello.elf` — minimal syscall and protected execution probes
+- `hello.elf`, optional `protected-hello.elf` — minimal syscall and protected execution probes
+- `big_pie.elf` — >160 KiB executable split-bus PIE probe (function-pointer table, switch jump table, `.rodata`, `.data`, `.bss`)
+- `arena-large.elf`, optional `protected-large.elf` — multi-segment code/data/stack probes
 - `smp_bench.elf` — dual-core SMP scheduling and multithreading benchmark
 - `dyad_bench.elf`, `dyad_bench_hw.elf` — core kernel and peripheral benchmarks
 - `led_demo.elf`, `uio_led.elf` — GPIO/RMT status LED and UIO example

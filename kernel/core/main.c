@@ -9,6 +9,7 @@
 #include <dyad/proc.h>
 #include <dyad/power.h>
 #include <dyad/vfs.h>
+#include <dyad/xipfs.h>
 #include <dyad/block.h>
 #include <dyad/devmodel.h>
 #include <dyad/rgroup.h>
@@ -210,8 +211,9 @@ void kernel_main(void)
     heap_add_region(_heap_internal_start,
                     (size_t)(_heap_internal_end - _heap_internal_start),
                     MEM_INTERNAL | MEM_DMA | MEM_KERNEL);
-    /* Post-stage0 internal SRAM reclaimed above APP_DRAM (0x3fce4000) and below ROM data (0x3fceffe0). */
-    heap_add_region((void *)(uintptr_t)0x3fce4000u, 0xbc00u,
+    /* Reserve only the static writable span of the immutable XIP catalog. */
+    const uintptr_t heap2 = APP_XIP_DRAM_BASE + xipfs_ram_reserved();
+    heap_add_region((void *)heap2, APP_XIP_DRAM_LIMIT - heap2,
                     MEM_INTERNAL | MEM_DMA | MEM_KERNEL);
     slab_init();
     mm_adv_init();
@@ -256,9 +258,11 @@ void kernel_main(void)
             psram_ok = true;
             heap_add_region(psram_base(), psram_size(), MEM_PSRAM | MEM_KERNEL);
             mm_zone_update();
-            klog_info("mm", "%s PSRAM %u KiB added",
+            klog_info("mm", "%s PSRAM %u KiB @ %u MHz (exec=%d)",
                     psram_is_octal() ? "octal" : "quad",
-                    (unsigned)(psram_size() / 1024u));
+                    (unsigned)(psram_size() / 1024u),
+                    (unsigned)psram_freq_mhz(),
+                    psram_exec_available() ? 1 : 0);
         } else if (CONFIG_OCTAL_PSRAM || CONFIG_QUAD_PSRAM) {
             klog_warn("mm", "PSRAM initialization failed (%d)", psram_status);
         }
@@ -268,6 +272,7 @@ void kernel_main(void)
     vfs_init();
     devfs_init();
     procfs_init();
+    if (xipfs_init() < 0) klog_err("fs", "flash XIP catalog unavailable");
     run_initcalls();
     dm_probe_all();
     kobj_init();
@@ -276,13 +281,31 @@ void kernel_main(void)
     if (!root_fs_ok) klog_warn("fs", "root filesystem unavailable");
     host_init();
 
+    bool world_ok = false;
     if (!safe_mode && CONFIG_WORLD1) {
         int protection = arch_world_init();
         if (protection < 0) klog_warn("pms", "World 1 unavailable (%d)", protection);
+        else world_ok = true;
     } else if (CONFIG_PMS_KERNEL_TEXT) {
         int pms = arch_pms_init();
         if (pms < 0) klog_warn("pms", "kernel text protection unavailable (%d)", pms);
         else klog_info("pms", "SRAM kernel text protection locked");
+    }
+
+    /* Only boot-time ownership changes: no live process can reference these ranges. */
+    if (!world_ok) {
+        if (!CONFIG_WORLD1) klog_info("pms", "World 1 disabled");
+        extern bool proc_fixed_stacks_reserved;
+        proc_fixed_stacks_reserved = false;
+        heap_add_region((void *)(uintptr_t)0x3fcd8000u, 0x8000u,
+                        MEM_INTERNAL | MEM_DMA | MEM_KERNEL);
+        if (!CONFIG_PMS_KERNEL_TEXT) {
+            elf_sram_pool_lockout(true);
+            heap_add_region((void *)(uintptr_t)APP_SRAM_D_ALIAS_BASE, APP_IRAM_POOL_SIZE,
+                            MEM_INTERNAL | MEM_DMA | MEM_IRAM | MEM_KERNEL);
+            klog_info("mm", "shared internal executable/data SRAM enabled");
+        }
+        mm_zone_update();
     }
 
     smp_boot_ap(ap_stack + sizeof(ap_stack));

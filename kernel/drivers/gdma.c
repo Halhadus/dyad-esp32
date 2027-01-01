@@ -171,6 +171,17 @@ static void gdma_reset_tx(int ch)
     memw();
 }
 
+/* External RX buffers must be CPU-visible before publishing completion. */
+static void gdma_rx_sync(int ch)
+{
+    for (int i = 0; i < GDMA_MAX_DESCS; i++) {
+        uint32_t addr = in_descs[ch][i].buf_addr, len = in_descs[ch][i].ctrl & 0xfffu;
+        if (addr && len && is_ext_psram((const void *)(uintptr_t)addr, len))
+            dcache_sync_range((const void *)(uintptr_t)addr, len, false);
+        if (!in_descs[ch][i].next_addr || in_descs[ch][i].next_addr == (uint32_t)(uintptr_t)&in_descs[ch][0]) break;
+    }
+}
+
 static void gdma_rx_isr(void *arg)
 {
     int ch = (int)(uintptr_t)arg;
@@ -182,6 +193,7 @@ static void gdma_rx_isr(void *arg)
     gdma_irqs++;
     int rc = (st & (BIT(2) | BIT(3))) ? -EIO : 0;
     if (rc < 0) gdma_errors++;
+    if (ch_rx_peri[ch] >= 0) gdma_rx_sync(ch);
     rx_status[ch] = rc;
     comp_complete_all(&rx_done[ch]);
     gdma_done_cb_t cb = rx_cb[ch];
@@ -442,14 +454,14 @@ bool gdma_can_use(const void *dst, const void *src, size_t len)
 {
     if (!dst || !src || len < GDMA_MIN_BYTES || (len & 3u)) return false;
     uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
-    if (d < s + len && s < d + len) return false;
+    if (len > UINTPTR_MAX - d || len > UINTPTR_MAX - s || (d < s + len && s < d + len)) return false;
     bool d_int = is_internal_sram(dst, len);
     bool s_int = is_internal_sram(src, len);
     if (d_int && s_int) return true;
     if (gdma_psram_ready && (len & (GDMA_PSRAM_ALIGN - 1u)) == 0) {
         bool d_ext = is_ext_psram(dst, len);
         bool s_ext = is_ext_psram(src, len);
-        return (d_int || d_ext) && (s_int || s_ext);
+        return (d_int || d_ext) && (s_int || s_ext) && (!d_ext || !s_ext || gdma_psram2psram_ready);
     }
     return false;
 }
@@ -524,7 +536,7 @@ int gdma_periph_start_sg(int ch, enum gdma_dir dir, uint32_t peri_id,
     uint32_t ps_n = 0;
     for (int i = 0; i < count; i++) {
         if (!items[i].buf || items[i].len == 0 || items[i].len > GDMA_MAX_CHUNK) return -EINVAL;
-        if (!is_internal_sram(items[i].buf, items[i].len) && !is_ext_psram(items[i].buf, items[i].len))
+        if (!gdma_addr_dma_ok(items[i].buf, items[i].len))
             return -EINVAL;
         if (is_ext_psram(items[i].buf, items[i].len)) {
             ps_addrs[ps_n] = (uintptr_t)items[i].buf;
@@ -534,9 +546,12 @@ int gdma_periph_start_sg(int ch, enum gdma_dir dir, uint32_t peri_id,
         total += items[i].len;
     }
     if (ps_n > 0u) {
+        if (cyclic && dir == GDMA_DIR_RX) return -EOPNOTSUPP;
         (void)dma_cache_batch_ranges(ps_addrs, ps_lens, &ps_n);
-        for (uint32_t i = 0; i < ps_n; i++)
-            dcache_sync_range((const void *)ps_addrs[i], ps_lens[i], dir == GDMA_DIR_TX);
+        for (uint32_t i = 0; i < ps_n; i++) {
+            dcache_sync_range((const void *)ps_addrs[i], ps_lens[i], true);
+            if (dir == GDMA_DIR_RX) dcache_sync_range((const void *)ps_addrs[i], ps_lens[i], false);
+        }
     }
 
     uint32_t f = spin_lock_irqsave(&gdma_lock);
@@ -634,8 +649,8 @@ int gdma_periph_start(int ch, uint32_t peri_id, void *rx_buf, size_t rx_len,
 {
     if ((!!rx_buf != !!rx_len) || (!!tx_buf != !!tx_len) || (!rx_len && !tx_len)) return -EINVAL;
     if (rx_len > GDMA_MAX_TRANSFER || tx_len > GDMA_MAX_TRANSFER) return -E2BIG;
-    if ((rx_len && !is_internal_sram(rx_buf, rx_len) && !is_ext_psram(rx_buf, rx_len)) ||
-        (tx_len && !is_internal_sram(tx_buf, tx_len) && !is_ext_psram(tx_buf, tx_len))) return -EINVAL;
+    if ((rx_len && !gdma_addr_dma_ok(rx_buf, rx_len)) ||
+        (tx_len && !gdma_addr_dma_ok(tx_buf, tx_len))) return -EINVAL;
     int r = 0;
     if (rx_len) {
         r = gdma_periph_start_buf(ch, GDMA_DIR_RX, peri_id, rx_buf, rx_len);
@@ -683,17 +698,8 @@ int gdma_periph_wait(int ch, bool wait_rx, bool wait_tx)
         if (wait_rx) gdma_reset_rx(ch);
         if (wait_tx) gdma_reset_tx(ch);
     }
-    if (rc == 0 && wait_rx) {
-        /* Post-DMA D-cache invalidate for any external PSRAM RX descriptor buffers */
-        for (int i = 0; i < GDMA_MAX_DESCS; i++) {
-            uint32_t addr = in_descs[ch][i].buf_addr;
-            uint32_t len = in_descs[ch][i].ctrl & 0xfffu;
-            if (addr && len && is_ext_psram((const void *)(uintptr_t)addr, len))
-                dcache_sync_range((const void *)(uintptr_t)addr, len, false);
-            if (!in_descs[ch][i].next_addr || in_descs[ch][i].next_addr == (uint32_t)(uintptr_t)&in_descs[ch][0])
-                break;
-        }
-    }
+    /* Interrupt completion already performed cache synchronization. */
+    if (wait_rx && !rx_done[ch].done) gdma_rx_sync(ch);
     bool drop_pm = false;
     uint32_t f = spin_lock_irqsave(&gdma_lock);
     if (wait_rx) {

@@ -227,17 +227,25 @@ static XIP_TEXT void proc_finish_exit(struct proc *p)
     }
 #endif
     /* Threads and asynchronous work are quiescent. Keep the result
-       waitable while making the fixed-address ELF arena reusable. */
-    if (p->image_base) elf_release(p->image_base);
+       waitable while making the executable image memory reusable. */
+    elf_release_alloc(p->elf_alloc);
 #ifndef HOST_TEST
     sup_report_pid_exit(p->pid, p->exit_code);
 #endif
     irq = spin_lock_irqsave(&proc_lock);
+    p->elf_alloc = NULL;
     p->image_base = NULL;
     p->image_size = 0;
+    p->entry = NULL;
+    p->exec_base = NULL;
+    p->exec_size = 0;
+    p->data_base = NULL;
+    p->data_size = 0;
+    p->exec_mode = EXEC_NONE;
     p->arena_slots = 0;
     p->brk_base = NULL;
     p->user_stack = NULL;
+    p->user_stack_size = 0;
     p->state = PROC_ZOMBIE;
     p->reaping = false;
     struct proc *parent = proc_find(p->ppid);

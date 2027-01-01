@@ -314,7 +314,7 @@ void stage0_entry(void)
     *(volatile uint32_t *)(uintptr_t)0x60009004u |= (1u << 9) | (1u << 8); /* IO_MUX_GPIO0 FUN_IE | FUN_WPU */
     for (volatile unsigned settle = 0; settle < 4000u; settle++) { }
     const bool gpio0_high = ((*(const volatile uint32_t *)(uintptr_t)GPIO_IN_REG) & 1u) != 0u;
-    puts0(secure ? "dyad stage0 secure boot\n" : "dyad stage0 development build\n");
+    puts0(secure ? "dyad stage0 secure boot\n" : "dyad stage0 (Secure Boot eFuse not enabled)\n");
     if (encrypted) {
         ROM_Boot_Cache_Init();
         uint32_t dc_auto = Cache_Disable_DCache();

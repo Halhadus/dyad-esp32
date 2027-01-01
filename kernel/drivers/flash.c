@@ -45,28 +45,35 @@ bool flash_is_encrypted(void) { return flash_enc; }
 
 bool flash_secure_boot_enabled(void) { return ets_efuse_secure_boot_enabled() != 0; }
 
+static IRAM_ATTR bool row_erased(const uint32_t *words)
+{
+    uint32_t all = UINT32_MAX;
+    for (size_t i = 0; i < XTS_ROW / sizeof(*words); i++) all &= words[i];
+    return all == UINT32_MAX;
+}
+
 static IRAM_ATTR int flash_read_encrypted(uint32_t addr, void *buf, size_t len)
 {
     uint8_t *dst = buf;
-    uint32_t raw[256u / sizeof(uint32_t)];
+    uint32_t raw[512u / sizeof(uint32_t)];
     while (len) {
         const uint32_t start = ALIGN_DOWN(addr, XTS_ROW);
+        const uint32_t page = ALIGN_DOWN(start, FLASH_PAGE);
         const size_t offset = addr - start;
         size_t batch = MIN(len, sizeof(raw) - offset);
-        /* Read ciphertext once per batch, while still testing every XTS row. */
+        batch = MIN(batch, FLASH_PAGE - (addr - page));
+        /* Erased rows are raw 0xff, not decrypted 0xff. Test every row and
+           copy adjacent rows of the same kind as one span. */
         if (esp_rom_spiflash_read(start, raw, (int32_t)ALIGN_UP(offset + batch, XTS_ROW)) != 0) return -EIO;
         while (batch) {
             const uint32_t row = ALIGN_DOWN(addr, XTS_ROW);
-            const uint32_t page = ALIGN_DOWN(row, FLASH_PAGE);
-            const uint32_t *words = raw + (row - start) / sizeof(raw[0]);
-            uint32_t all = UINT32_MAX;
-            for (size_t i = 0; i < XTS_ROW / sizeof(raw[0]); i++) all &= words[i];
+            bool erased = row_erased(raw + (row - start) / sizeof(raw[0]));
             size_t take = MIN(batch, XTS_ROW - (addr - row));
-            if (all == UINT32_MAX) {
-                memset(dst, 0xff, take);
-            } else {
+            while (take < batch && row_erased(raw + (addr + take - start) / sizeof(raw[0])) == erased)
+                take += MIN(batch - take, XTS_ROW);
+            if (erased) memset(dst, 0xff, take);
+            else {
                 if (mapped_page != page) {
-                    /* Drop the old mapping even when rewriting the same physical page. */
                     REG_WRITE(FLASH_WINDOW_MMU_ENTRY, FLASH_MMU_INVALID);
                     mapped_page = UINT32_MAX;
                     memw();
@@ -85,6 +92,26 @@ static IRAM_ATTR int flash_read_encrypted(uint32_t addr, void *buf, size_t len)
     return 0;
 }
 
+/* ROM flash operations may suspend both caches. Never pass cached RAM or an
+   unaligned buffer to the ROM; use a bounded internal-stack bounce buffer. */
+static IRAM_ATTR int flash_read_raw(uint32_t addr, void *buf, size_t len)
+{
+    uintptr_t dst = (uintptr_t)buf;
+    if (dst >= S3_DMA_DRAM_LOW && dst < S3_DMA_DRAM_HIGH &&
+        len <= S3_DMA_DRAM_HIGH - dst && !((dst | addr | len) & 3u))
+        return esp_rom_spiflash_read(addr, buf, (int32_t)len) == 0 ? 0 : -EIO;
+    uint32_t staging[128];
+    uint8_t *out = buf;
+    while (len) {
+        uint32_t start = ALIGN_DOWN(addr, 4u);
+        size_t skip = addr - start, take = MIN(len, sizeof(staging) - skip);
+        if (esp_rom_spiflash_read(start, staging, (int32_t)ALIGN_UP(skip + take, 4u)) != 0) return -EIO;
+        memcpy(out, (uint8_t *)staging + skip, take);
+        out += take; addr += take; len -= take;
+    }
+    return 0;
+}
+
 IRAM_ATTR int flash_read(uint32_t addr, void *buf, size_t len)
 {
     if (!buf || addr > CONFIG_FLASH_SIZE || len > CONFIG_FLASH_SIZE - addr) return -EINVAL;
@@ -97,7 +124,7 @@ IRAM_ATTR int flash_read(uint32_t addr, void *buf, size_t len)
     uint32_t f = spin_lock_irqsave(&flash_lock);
     int r = flash_enc
         ? flash_read_encrypted(addr, buf, len)
-        : (esp_rom_spiflash_read(addr, buf, (int32_t)len) == 0 ? 0 : -EIO);
+        : flash_read_raw(addr, buf, len);
     spin_unlock_irqrestore(&flash_lock, f);
     if (parked) smp_unpark_ap();
     return r;
@@ -116,6 +143,12 @@ IRAM_ATTR int flash_write(uint32_t addr, const void *buf, size_t len)
     uint32_t f = spin_lock_irqsave(&flash_lock);
     int r = 0;
     const uint8_t *src = buf;
+    uintptr_t src_addr = (uintptr_t)src;
+    if (!flash_enc && src_addr >= S3_DMA_DRAM_LOW && src_addr < S3_DMA_DRAM_HIGH &&
+        len <= S3_DMA_DRAM_HIGH - src_addr && !((src_addr | addr | len) & 3u) && len) {
+        r = esp_rom_spiflash_write(addr, (const uint32_t *)src, (int32_t)len);
+        len = 0;
+    }
     while (len && r == 0) {
         uint32_t staging[64];
         size_t count = MIN(len, sizeof(staging));

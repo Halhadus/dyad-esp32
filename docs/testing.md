@@ -80,9 +80,17 @@ python3 tests/qemu_shell_test.py build/flash.bin --qemu qemu-system-xtensa
 - Board tests on `0.9.002` confirmed ELF arena reuse before `wait`, stable ELF-launch DMA counters, and passing core and hardware benchmarks. The hardware SHA benchmark still recorded DMA timeouts. Board tests on `0.9.003` showed those timeouts cleared and no persistent heap change after repeated IRQ-free UIO claims.
 - On `0.9.004`, the board passed repeated DSP self-tests without retaining heap memory, CPU1 parking accounting, and cross-core process teardown.
 - For `0.9.005`, run `bench hw` for synchronous and asynchronous GDMA, UIO timer IRQ, and concurrent FPU/PIE register preservation. The benchmark also checks the GDMA timeout and error deltas.
-- On the board, check `sleep light 10` followed by `run /bin/hello.elf`. For World 1, run `./dyad ctl --port /dev/ttyACM0 exec /bin/protected-hello.elf --protected` and collect its reported PID with `wait`. The program should exit with status 2 after the kernel confirms the World 1 transition. QEMU lacks the World Controller registers.
+- On the board, check `sleep light 10` followed by `run /bin/hello.elf`. For optional World 1, build with `./dyad build EXTRA_CFLAGS=-DCONFIG_WORLD1=1` and flash that image, then run `./dyad ctl --port /dev/ttyACM0 exec /bin/protected-hello.elf --protected` and collect its reported PID with `wait`. The program should exit with status 2 after the kernel confirms the World 1 transition. QEMU lacks the World Controller registers.
 
 ### Known QEMU Notes
 
-- The default image boots with internal SRAM only (`psram=none`). For external PSRAM testing, build with `CONFIG_QUAD_PSRAM=1` and `CONFIG_QEMU_PSRAM=1` and pass `-m 2M`, `-m 4M`, or `-m 8M`.
+- The same image probes physical and emulated Quad PSRAM. QEMU without PSRAM uses internal SRAM only; pass `-m 2M`, `-m 4M`, or `-m 8M` for external RAM. Use `--expect-psram-exec` with the smoke test to require large PSRAM PIE execution. The smoke test also runs the default immutable flash XIP applications repeatedly and checks that the VFS cannot modify them. Use `--xip-only` for a targeted catalog lifecycle test, including on signed/encrypted images; the default smoke test also exercises mutable LittleFS.
 - See [Memory Map](reference/memory-map.md) for heap region details and [Drivers & Kernel Layers](reference/drivers.md) for direct MMIO drivers vs. stateful ABI layers and physical hardware test items.
+
+
+To test an ELF whose RX segment exceeds 1 MiB without including it in every production rootfs:
+
+```sh
+./dyad build EXTRA_APPS=build/apps/large-pie.elf
+python3 tests/qemu_smoke.py build/flash.bin --psram-mib 2 --expect-psram-exec --expect-large-pie --expect-world1-unavailable
+```

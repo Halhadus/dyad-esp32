@@ -5,6 +5,7 @@
 #include <dyad/irq.h>
 #include <dyad/sched.h>
 #include <dyad/proc.h>
+#include <dyad/mm.h>
 #include <uapi/dyad/syscall_nr.h>
 #include "regs.h"
 
@@ -230,9 +231,17 @@ IRAM_ATTR void smp_send_ipi(int target_core)
 }
 
 extern void time_core_tick(void);
+bool proc_fixed_stacks_reserved = true;
+volatile bool psram_exec_probe_active;
+extern void psram_probe_fail(void);
 
 void trap_handler_c(uint32_t *frame, uint32_t cause, uint32_t vaddr)
 {
+    if (psram_exec_probe_active && frame[16] - PSRAM_IADDR_BASE < 32u &&
+        (cause == 0u || cause == 2u || cause == 12u || cause == 14u || cause == 16u || cause == 17u || cause == 20u)) {
+        frame[16] = (uintptr_t)psram_probe_fail;
+        return;
+    }
     struct thread *thread = current_thread();
     struct proc *p = thread ? thread->proc : NULL;
     if (p && p->protected && (frame[17] & BIT(5))) {
@@ -246,7 +255,7 @@ void trap_handler_c(uint32_t *frame, uint32_t cause, uint32_t vaddr)
             if (frame[16] != base + PROC_WORLD1_PROBE_OFFSET) proc_exit(p, -EFAULT);
             if (cause == 1) {
                 p->world_started = true;
-                frame[16] = (uintptr_t)p->brk_base;
+                frame[16] = (uintptr_t)p->entry;
                 klog_info("pms", "World 1 transition verified for pid=%d", p->pid);
                 return;
             }
@@ -269,12 +278,12 @@ void trap_handler_c(uint32_t *frame, uint32_t cause, uint32_t vaddr)
             else irq_dispatch(i);
         }
         struct thread *t = current_thread();
-        if (t && t->proc && t->proc->image_base &&
-            frame[16] - (uintptr_t)t->proc->image_base < proc_iram_size(t->proc))
+        uintptr_t eb = (t && t->proc) ? (uintptr_t)proc_exec_base(t->proc) : 0u;
+        size_t es = (t && t->proc) ? proc_iram_size(t->proc) : 0u;
+        if (eb && frame[16] - eb < es)
             proc_check_exit(t->proc);
         if ((tick || ipi) && t && (sched_should_preempt() ||
-            (tick && sched_preemptible() && t->proc && t->proc->image_base &&
-             frame[16] - (uintptr_t)t->proc->image_base < proc_iram_size(t->proc))))
+            (tick && sched_preemptible() && eb && frame[16] - eb < es)))
             sched_resched();
         return;
     }

@@ -148,35 +148,54 @@ def test_app_link_profiles():
         tmp = Path(folder)
         obj = tmp / "app.o"
         subprocess.run(["as", "-o", str(obj)], input=b'.section .entry.text,"ax"\n.global _start\n_start: nop\n', check=True)
-        for world in (0, 1):
-            for arena in range(4):
-                for slots in range(1, 5 - arena):
-                    elf = tmp / "app.elf"
-                    subprocess.run(["ld", f"--defsym=app_arena={arena}", f"--defsym=app_world1={world}",
-                                    f"--defsym=app_slots={slots}", "-T", str(root / "sdk/app.ld"),
-                                    "-o", str(elf), str(obj)], check=True)
-                    data = elf.read_bytes()
-                    assert data[:6] == b"\x7fELF\x02\x01"
-                    entry, phoff = struct.unpack_from("<QQ", data, 24)
-                    entsize, num = struct.unpack_from("<HH", data, 54)
-                    ph = [struct.unpack_from("<IIQQQQQQ", data, phoff + i * entsize) for i in range(num)]
-                    rx = next(p for p in ph if p[0] == 1 and p[1] == 5)
-                    rw = next(p for p in ph if p[0] == 1 and p[1] == 6)
-                    assert entry == rx[3] == 0x40390000 + arena * 0x4000 + world * 0x400
-                    assert rw[3] == (0x3fcd8000 + arena * 0x2000 if world else 0x3fce0000 + arena * 0x1000)
-                    assert rw[5] == 0 and rw[6] == (slots * 0x1000 if slots > 1 else 0)
+
+        # Default split-bus PIE linker profile (sdk/app.ld)
+        pie_elf = tmp / "pie.elf"
+        subprocess.run(["ld", "-pie", "--no-dynamic-linker", "-T", str(root / "sdk/app.ld"),
+                        "-o", str(pie_elf), str(obj)], check=True)
+        pdata = pie_elf.read_bytes()
+        assert pdata[:6] == b"\x7fELF\x02\x01"
+        pentry, pphoff = struct.unpack_from("<QQ", pdata, 24)
+        pentsize, pnum = struct.unpack_from("<HH", pdata, 54)
+        pph = [struct.unpack_from("<IIQQQQQQ", pdata, pphoff + i * pentsize) for i in range(pnum)]
+        prx = next(p for p in pph if p[0] == 1 and p[1] == 5)
+        prw = next(p for p in pph if p[0] == 1 and p[1] == 6)
+        assert pentry == prx[3] == 0x42000000
+        assert prw[3] == 0x3c000000
+        assert any(p[0] == 2 for p in pph)  # PT_DYNAMIC present
+
+        # World 1 fixed-SRAM arena linker profile (sdk/app_world1.ld)
+        for arena in range(4):
+            for slots in range(1, 5 - arena):
+                elf = tmp / "app.elf"
+                subprocess.run(["ld", f"--defsym=app_arena={arena}", f"--defsym=app_slots={slots}",
+                                "-T", str(root / "sdk/app_world1.ld"),
+                                "-o", str(elf), str(obj)], check=True)
+                data = elf.read_bytes()
+                assert data[:6] == b"\x7fELF\x02\x01"
+                entry, phoff = struct.unpack_from("<QQ", data, 24)
+                entsize, num = struct.unpack_from("<HH", data, 54)
+                ph = [struct.unpack_from("<IIQQQQQQ", data, phoff + i * entsize) for i in range(num)]
+                rx = next(p for p in ph if p[0] == 1 and p[1] == 5)
+                rw = next(p for p in ph if p[0] == 1 and p[1] == 6)
+                assert entry == rx[3] == 0x40390000 + arena * 0x4000 + 0x400
+                assert rw[3] == 0x3fcd8000 + arena * 0x2000
+                assert rw[5] == 0 and rw[6] == (slots * 0x1000 if slots > 1 else 0)
         result = subprocess.run(["ld", "--defsym=app_arena=3", "--defsym=app_slots=2",
-                                 "-T", str(root / "sdk/app.ld"), "-o", str(tmp / "bad.elf"), str(obj)],
+                                 "-T", str(root / "sdk/app_world1.ld"), "-o", str(tmp / "bad.elf"), str(obj)],
                                 capture_output=True)
-        assert result.returncode and b"invalid app arena span" in result.stderr
-    print("[PASS] SDK linker: all 20 valid arena profiles and invalid span rejection")
+        assert result.returncode and b"invalid World 1 app arena span" in result.stderr
+        result = subprocess.run(["ld", "--defsym=app_world1=0", "-T", str(root / "sdk/app_world1.ld"),
+                                 "-o", str(tmp / "bad.elf"), str(obj)], capture_output=True)
+        assert result.returncode and b"app_world1 is no longer a linker option" in result.stderr
+    print("[PASS] SDK linker: split-bus PIE (app.ld) and all 10 World 1 SRAM profiles (app_world1.ld) + invalid span rejection")
 
 def test_elfs():
     apps = Path(__file__).resolve().parent.parent / "build" / "apps"
     for name in ("hello.elf", "led_demo.elf", "rng_demo.elf", "sensors_pm_demo.elf",
                  "timers_pwm_demo.elf", "comm_demo.elf", "fs_demo.elf", "dsp_demo.elf",
                  "region_probe.elf", "smp_bench.elf", "crypto_test.elf",
-                 "crypto_ext.elf", "hw_probe.elf", "uio_led.elf", "arena-large.elf", "protected-large.elf"):
+                 "crypto_ext.elf", "hw_probe.elf", "uio_led.elf", "arena-large.elf", "protected-large.elf", "big_pie.elf"):
         p = apps / name
         if not p.exists():
             print(f"[SKIP] {name}: target build not present")

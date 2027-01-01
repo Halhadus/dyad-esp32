@@ -100,12 +100,13 @@ int region_write(int owner, uint32_t handle, size_t offset, const void *src, siz
     return (int)size;
 }
 
-int region_destroy(int owner, uint32_t handle)
+int region_destroy_sized(int owner, uint32_t handle, size_t *size_out)
 {
     uint32_t f = spin_lock_irqsave(&region_lock);
     struct region_slot *s = lookup(owner, handle);
     if (!s) { spin_unlock_irqrestore(&region_lock, f); return -EINVAL; }
     void *mem = s->base;
+    if (size_out) *size_out = s->size;
     s->base = NULL;
     s->size = 0;
     s->active = false;
@@ -113,6 +114,8 @@ int region_destroy(int owner, uint32_t handle)
     kfree(mem);
     return 0;
 }
+
+int region_destroy(int owner, uint32_t handle) { return region_destroy_sized(owner, handle, NULL); }
 
 void region_destroy_owner(int owner)
 {

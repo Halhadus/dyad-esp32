@@ -98,12 +98,8 @@ case "$cmd" in
         make -C "$repo_dir/tests" clean
         exec make -C "$repo_dir/tests" run
         ;;
-    build)
+    build|build-qemu)
         exec make -C "$repo_dir" PYTHON="$py_bin" image "$@"
-        ;;
-    build-qemu)
-        make -C "$repo_dir" distclean
-        exec make -C "$repo_dir" PYTHON="$py_bin" image EXTRA_CFLAGS="-DCONFIG_QUAD_PSRAM=1 -DCONFIG_QEMU_PSRAM=1" "$@"
         ;;
     qemu-test)
         exec make -C "$repo_dir" PYTHON="$py_bin" qemu-test "$@"
@@ -174,7 +170,7 @@ Usage: ./dyad <command> [args]
   env                                           Show resolved workspace/tool/port paths
   test                                          Run native host unit tests
   build                                         Build standalone 4 MiB image (build/flash.bin)
-  build-qemu                                    Build QEMU image with PSRAM simulation flag
+  build-qemu                                    Alias for build (same image for QEMU and hardware)
   qemu-test                                     Build and run QEMU smoke test
   sign <args...>                                Sign and optionally encrypt a 4 MiB flash image
   cert <args...>                                Issue an eFuse-anchored app-signing certificate

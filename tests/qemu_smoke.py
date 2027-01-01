@@ -61,18 +61,61 @@ def echo_uart_probe(endpoint):
     except OSError:
         return
 
+def test_xip(wire, check_mutable_copy):
+    # Direct XIP must work on the same firmware, with or without PSRAM.
+    xip_path = "/xip/xip_demo.elf"
+    xip_file = io.BytesIO()
+    assert dyadctl.download(wire, xip_path, xip_file) > 65536
+    assert xip_file.getvalue()[:4] == b"\x7fELF"
+    before = struct.unpack_from("<IIII", dyadctl.xfer(wire, dyadctl.HC_MEMINFO)[2])
+    for _ in range(3):
+        run_app(wire, xip_path.encode(), 0)
+        run_app(wire, b"/xip/hello.elf", 2)
+    p1 = spawn(wire, b"/xip/hello.elf")
+    p2 = spawn(wire, b"/xip/hello.elf")
+    wait_app(wire, p1, 2)
+    wait_app(wire, p2, 2)
+    run_app(wire, b"/xip/crypto_test.elf", 0)
+    run_app(wire, b"/xip/region_probe.elf", 0)
+    after = struct.unpack_from("<IIII", dyadctl.xfer(wire, dyadctl.HC_MEMINFO)[2])
+    assert before == after, (before, after)
+    try:
+        dyadctl.upload(wire, io.BytesIO(b"not writable"), xip_path)
+    except dyadctl.DeviceError as error:
+        assert error.status in (-errno.EROFS, -errno.EACCES), error
+    else:
+        raise AssertionError("XIP filesystem writable")
+    print("[PASS] flash XIP (>64 KiB), immutable VFS, static data/BSS, concurrent launch and heap recovery")
+
+    if check_mutable_copy:
+        # The same virtual addresses must not be accepted from mutable storage.
+        dyadctl.upload(wire, io.BytesIO(xip_file.getvalue()), "/bin/copied-xip.elf")
+        try:
+            spawn(wire, b"/bin/copied-xip.elf")
+        except dyadctl.DeviceError as error:
+            assert error.status in (-errno.ENOEXEC, -errno.EACCES, -errno.ENOMEM), error
+        else:
+            raise AssertionError("mutable copied XIP ELF was executable in place")
+        print("[PASS] copied static XIP ELF is not accepted from mutable storage")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("flash", type=Path)
     parser.add_argument("--qemu", default="qemu-system-xtensa")
+    parser.add_argument("--rpc-timeout", type=float, default=8)
     parser.add_argument("--boot-seconds", type=float, default=3)
     parser.add_argument("--psram-mib", type=int, choices=(2, 4, 8))
+    parser.add_argument("--expect-psram-exec", action="store_true")
+    parser.add_argument("--expect-large-pie", action="store_true", help="Run optional large-pie.elf in rootfs")
     parser.add_argument("--expect-gdma", action="store_true")
     parser.add_argument("--efuse", type=Path)
     parser.add_argument("--secure", action="store_true")
     parser.add_argument("--encrypted", action="store_true")
     parser.add_argument("--expect-xip", action="store_true")
+    parser.add_argument("--xip-only", action="store_true", help="Run the direct XIP lifecycle and read-only VFS tests without mutable filesystem stress")
     parser.add_argument("--expect-world1-unavailable", action="store_true")
+    parser.add_argument("--expect-shared-sram", action="store_true")
     parser.add_argument("--uart-echo", action="store_true",
                         help="Verify UART1 TX and RX through an external QEMU serial echo")
     args = parser.parse_args()
@@ -96,7 +139,7 @@ def main():
             port.close()
             echo_thread = Thread(target=echo_uart_probe, args=(echo,), daemon=True)
             echo_thread.start()
-        wire = SerialPipe(proc)
+        wire = SerialPipe(proc, args.rpc_timeout)
         try:
             time.sleep(args.boot_seconds)
             assert dyadctl.xfer(wire, dyadctl.HC_PING)[2] == b"PONG"
@@ -118,21 +161,29 @@ def main():
             if args.expect_xip:
                 assert b"XIP code and read-only data self-test passed" in wire.received, wire.received
                 print("[PASS] flash mapping executes code and reads read-only data")
-            if args.expect_world1_unavailable:
+            if args.expect_world1_unavailable or b"World 1 disabled" in wire.received:
                 try:
                     dyadctl.xfer(wire, dyadctl.HC_EXEC_PROTECTED, b"/bin/protected-hello.elf")
                 except dyadctl.DeviceError as error:
                     assert error.status == -errno.EOPNOTSUPP, error
                 else:
                     raise AssertionError("World 1 application started without confirmed protection")
-                print("[PASS] World 1 launch fails closed on missing hardware registers")
+                print("[PASS] World 1 launch fails closed when not available")
+            total, free, psram_total, psram_free = struct.unpack_from("<IIII", dyadctl.xfer(wire, dyadctl.HC_MEMINFO)[2])
+            if args.expect_shared_sram:
+                assert b"shared internal executable/data SRAM enabled" in wire.received, wire.received
+                print(f"[PASS] shared SRAM: internal heap {total} B total, {free} B free")
             if args.psram_mib:
-                mem = dyadctl.xfer(wire, dyadctl.HC_MEMINFO)[2]
-                assert struct.unpack_from("<I", mem, 8)[0] == args.psram_mib * 1024 * 1024, mem
+                assert psram_total == args.psram_mib * 1024 * 1024, psram_total
                 print(f"[PASS] {args.psram_mib} MiB PSRAM detected and attached to allocator")
+            elif psram_total == 0:
+                print("[PASS] boot without PSRAM")
             if args.expect_gdma:
                 assert b"SRAM copy self-test passed (m2m_trig=" in wire.received, wire.received
                 print("[PASS] boot GDMA internal SRAM copy self-test")
+            if args.xip_only:
+                test_xip(wire, check_mutable_copy=False)
+                return
             root = Path(__file__).resolve().parents[1]
             app = (root / "build/apps/hello.elf").read_bytes()
             assert dyadctl.upload(wire, io.BytesIO(app), "/bin/uploaded.elf") == len(app)
@@ -144,7 +195,34 @@ def main():
             run_app(wire, b"/bin/arena-large.elf", 0)
             run_app(wire, b"/bin/arena-large.elf", 0)
             run_app(wire, b"/bin/hello.elf", 2)
-            print("[PASS] four-slot app executes beyond first IRAM slot, uses large data/stack and releases arenas")
+            print("[PASS] dynamic app executes beyond first IRAM slot, uses large data/stack and releases allocations")
+            test_xip(wire, check_mutable_copy=True)
+
+            fixed = struct.pack("<16sHHIIIIIHHHHHH", b"\x7fELF\x01\x01\x01", 2, 94, 1,
+                                0x40390000, 52, 0, 0, 52, 32, 1, 0, 0, 0)
+            fixed += struct.pack("<8I", 1, 84, 0x40390000, 0x40390000, 4, 4, 5, 4) + bytes(4)
+            dyadctl.upload(wire, io.BytesIO(fixed), "/bin/fixed-exec.elf")
+            try:
+                spawn(wire, b"/bin/fixed-exec.elf")
+            except dyadctl.DeviceError as error:
+                assert error.status == (-errno.EACCES if args.secure else -errno.ENOEXEC), error
+            else:
+                raise AssertionError("fixed-address normal ELF accepted")
+            print("[PASS] fixed-address normal ELF rejected")
+            if args.expect_psram_exec:
+                assert b"exec=1" in wire.received, wire.received
+                free_before = struct.unpack_from("<I", dyadctl.xfer(wire, dyadctl.HC_MEMINFO)[2], 12)[0]
+                run_app(wire, b"/bin/big_pie.elf", 0)
+                run_app(wire, b"/bin/big_pie.elf", 0)
+                free_after = struct.unpack_from("<I", dyadctl.xfer(wire, dyadctl.HC_MEMINFO)[2], 12)[0]
+                assert free_after == free_before, (free_before, free_after)
+                print(f"[PASS] large PSRAM executable code, data, relocations and repeated load/release ({free_after} B free)")
+            if args.expect_large_pie:
+                free_before = struct.unpack_from("<I", dyadctl.xfer(wire, dyadctl.HC_MEMINFO)[2], 12)[0]
+                run_app(wire, b"/bin/large-pie.elf", 0)
+                free_after = struct.unpack_from("<I", dyadctl.xfer(wire, dyadctl.HC_MEMINFO)[2], 12)[0]
+                assert free_after == free_before, (free_before, free_after)
+                print("[PASS] >1 MiB RX image fits in 2 MiB PSRAM without duplicate code backing")
             if args.secure:
                 unlisted = (root / "build/apps/hello.elf").read_bytes() + b"unlisted"
                 dyadctl.upload(wire, io.BytesIO(unlisted), "/bin/unlisted.elf")
@@ -190,7 +268,7 @@ def main():
             print("[PASS] runtime PM clock suspend/resume, active leases, policy and CPU governors")
             run_app(wire, b"/bin/checkpoint_probe.elf", 0)
             run_app(wire, b"/bin/smp_bench.elf", 0)
-            print("[PASS] fixed-address user stack, separate trap stack, local checkpoint and SMP threads")
+            print("[PASS] application stack, local checkpoint and SMP threads")
             print("[PASS] AES-128 encrypt/decrypt and SHA-256 known-answer vectors")
             logs = bytearray()
             for _ in range(12):

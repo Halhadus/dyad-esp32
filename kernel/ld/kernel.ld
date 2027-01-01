@@ -21,6 +21,7 @@ SECTIONS
         *update.o(.literal .literal.* .text .text.*)
         *host.o(.literal .literal.* .text .text.*)
         *procfs.o(.literal .literal.* .text .text.*)
+        *xipfs.o(.literal .literal.* .text .text.*)
         *spi.o(.literal .literal.* .text .text.*)
         *otg.o(.literal .literal.* .text .text.*)
         *usb_host.o(.literal .literal.* .text .text.*)
@@ -195,6 +196,11 @@ SECTIONS
         *gpio_adv.o(.rodata .rodata.*)
         *elf.o(.rodata .rodata.*)
         *uio.o(.rodata .rodata.*)
+        *xipfs.o(.rodata .rodata.*)
+        . = ALIGN(32);
+        _xip_catalog_start = .;
+        KEEP(*(.xip.catalog))
+        _xip_catalog_end = .;
     } > drom_seg
 
     .iram0.vectors : ALIGN(1024)
@@ -270,8 +276,8 @@ SECTIONS
     _user_stack_base = _protected_data;
     _user_stack_limit = 0x3fce0000;
     _heap_internal_end = _protected_data;
-    /* Region 0 minimum: 16 KiB. Region 1 (0x3fce4000..0x3fcefc00, 47 KiB) is added in kernel_main(),
-       keeping total internal DMA-capable heap well above 63 KiB. */
+    /* Region 0 minimum: 16 KiB. Region 1 (63 KiB minus XIP static data) is added in kernel_main();
+       unused protected SRAM is reclaimed only when its ownership permits. */
     ASSERT(_heap_internal_start + 16384 <= _heap_internal_end, "Insufficient internal heap")
     ASSERT(_protected_gate >= 0x4039c3c4 - 0x20000, "World 1 gate out of branch range (low)")
     ASSERT(_protected_gate <= 0x403903c4 + 0x1ffff, "World 1 gate out of branch range (high)")

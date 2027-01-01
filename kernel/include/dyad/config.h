@@ -3,7 +3,7 @@
 #define DYAD_CONFIG_H
 
 #define DYAD_NAME                "dyad"
-#define DYAD_VERSION             "0.9.012"
+#define DYAD_VERSION             "1.0.0"
 
 /* Logging defaults: 0=EMERG .. 6=INFO, 7=DEBUG, 8=TRACE, -1=OFF */
 #ifndef DYAD_LOG_LEVEL
@@ -40,7 +40,9 @@
 #define CONFIG_MAX_CORES         2
 
 #define CONFIG_FLASH_SIZE        (4u * 1024u * 1024u)
+#ifndef CONFIG_PSRAM_SIZE
 #define CONFIG_PSRAM_SIZE        (2u * 1024u * 1024u)
+#endif
 
 #define CONFIG_STAGE0_ADDR       0x000000u
 #define CONFIG_STAGE0_MAX_SIZE   0x00f000u
@@ -52,7 +54,9 @@
 
 #define CONFIG_STACK_DEFAULT     8192u
 #define CONFIG_PROC_STACK_DEF    10240u
-#define CONFIG_PROC_MEM_QUOTA    (256u * 1024u)
+#ifndef CONFIG_PROC_MEM_QUOTA
+#define CONFIG_PROC_MEM_QUOTA    CONFIG_PSRAM_SIZE
+#endif
 #define CONFIG_MAX_PROCS         16
 #define CONFIG_MAX_THREADS       48
 #define CONFIG_MAX_FDS           32
@@ -78,14 +82,14 @@
 #define CONFIG_PIN_UART0_RX      44
 
 #ifndef CONFIG_QUAD_PSRAM
-#define CONFIG_QUAD_PSRAM 0
+#define CONFIG_QUAD_PSRAM (!CONFIG_OCTAL_PSRAM)
 #endif
 
 #ifndef CONFIG_OCTAL_PSRAM
 #define CONFIG_OCTAL_PSRAM 0
 #endif
-#ifndef CONFIG_QEMU_PSRAM
-#define CONFIG_QEMU_PSRAM 0
+#ifndef CONFIG_PSRAM_FREQ_MHZ
+#define CONFIG_PSRAM_FREQ_MHZ 40
 #endif
 
 #ifndef CONFIG_VERIFIED_GDMA
@@ -100,7 +104,7 @@
 #endif
 
 #ifndef CONFIG_WORLD1
-#define CONFIG_WORLD1 1
+#define CONFIG_WORLD1 0
 #endif
 
 #ifndef CONFIG_PMS_KERNEL_TEXT

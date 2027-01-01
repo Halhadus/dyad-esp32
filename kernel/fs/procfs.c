@@ -5,6 +5,7 @@
 #include <dyad/power.h>
 #include <dyad/time.h>
 #include <dyad/proc.h>
+#include <dyad/xipfs.h>
 #include <dyad/sched.h>
 #include <dyad/log.h>
 #include <dyad/trace.h>
@@ -65,12 +66,31 @@ static ssize_t procfs_read(struct vfs_file *f, void *buf, size_t n)
     if (strcmp(f->path, "version") == 0) {
         len = snprintf(tmp, 2048, "%s %s (%s)\n", DYAD_NAME, DYAD_VERSION, __DATE__);
     } else if (strcmp(f->path, "meminfo") == 0) {
+        size_t px_bytes = 0, sp_free = 0, sp_total = 0;
+        uint32_t px_count = 0;
+        bool sp_reclaimed = false;
+        psram_exec_stats(&px_bytes, &px_count);
+        elf_sram_pool_stats(&sp_free, &sp_total, &sp_reclaimed);
+        size_t xip_bytes;
+        unsigned xip_count;
+        xipfs_stats(&xip_bytes, &xip_count);
         len = snprintf(tmp, 2048,
-            "InternalTotal: %u\nInternalFree: %u\nPsramTotal: %u\nPsramFree: %u\n",
+            "InternalTotal: %u\nInternalFree: %u\nPsramTotal: %u\nPsramFree: %u\n"
+            "PsramFreqMHz: %u\nPsramExecOk: %u\nPsramExecBytes: %u\nPsramExecCount: %u\n"
+            "AppSramPoolTotal: %u\nAppSramPoolFree: %u\nAppSramReclaimed: %u\n"
+            "FlashXipBytes: %u\nFlashXipCount: %u\nFlashXipRamReserved: %u\nFlashXipRamUsed: %u\n",
             (unsigned)heap_total_bytes(MEM_INTERNAL),
             (unsigned)heap_free_bytes(MEM_INTERNAL),
             (unsigned)heap_total_bytes(MEM_PSRAM),
-            (unsigned)heap_free_bytes(MEM_PSRAM));
+            (unsigned)heap_free_bytes(MEM_PSRAM),
+            (unsigned)psram_freq_mhz(),
+            psram_exec_available() ? 1u : 0u,
+            (unsigned)px_bytes,
+            (unsigned)px_count,
+            (unsigned)sp_total,
+            (unsigned)sp_free,
+            sp_reclaimed ? 1u : 0u, (unsigned)xip_bytes, xip_count,
+            (unsigned)xipfs_ram_reserved(), (unsigned)elf_xip_ram_used());
     } else if (strcmp(f->path, "cpuinfo") == 0) {
         static const char *const gnames[] = { "perf", "ondemand", "powersave", "conservative", "loadutil", "userspace" };
         int gov = power_get_governor();

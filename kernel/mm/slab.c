@@ -40,7 +40,7 @@ void slab_init(void)
 
 void *slab_alloc(size_t size, uint32_t flags)
 {
-    if (!size || (flags & (MEM_DMA | MEM_PSRAM))) return NULL;
+    if (!size || (flags & (MEM_DMA | MEM_PSRAM | MEM_IRAM | MEM_RTC))) return NULL;
     for (int i = 0; i < NUM_CACHES; i++) {
         if (size > caches[i].obj_size) continue;
         uint32_t f = spin_lock_irqsave(&caches[i].lock);

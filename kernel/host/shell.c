@@ -5,6 +5,7 @@
 #include <dyad/dev.h>
 #include <dyad/mm.h>
 #include <dyad/proc.h>
+#include <dyad/xipfs.h>
 #include <dyad/sched.h>
 #include <dyad/power.h>
 #include <dyad/log.h>
@@ -145,11 +146,25 @@ static void cmd_uptime(int argc, char *argv[])
 static void cmd_mem(int argc, char *argv[])
 {
     (void)argc; (void)argv;
-    sh_printf("internal: %u/%u (max %u)\npsram:    %u/%u (max %u)\n",
+    size_t px_bytes = 0, sp_free = 0, sp_total = 0;
+    uint32_t px_count = 0;
+    bool sp_reclaimed = false;
+    psram_exec_stats(&px_bytes, &px_count);
+    elf_sram_pool_stats(&sp_free, &sp_total, &sp_reclaimed);
+    sh_printf("internal: %u/%u (max %u)\npsram:    %u/%u (max %u) %uMHz exec=%u (%uB, %u apps)\napp_iram: %s (%u/%u)\n",
               (unsigned)heap_free_bytes(MEM_INTERNAL), (unsigned)heap_total_bytes(MEM_INTERNAL),
               (unsigned)heap_largest_free(MEM_INTERNAL),
               (unsigned)heap_free_bytes(MEM_PSRAM), (unsigned)heap_total_bytes(MEM_PSRAM),
-              (unsigned)heap_largest_free(MEM_PSRAM));
+              (unsigned)heap_largest_free(MEM_PSRAM),
+              (unsigned)psram_freq_mhz(), psram_exec_available() ? 1u : 0u,
+              (unsigned)px_bytes, (unsigned)px_count,
+              sp_reclaimed ? "reclaimed" : "pool",
+              (unsigned)sp_free, (unsigned)sp_total);
+    size_t xip_bytes;
+    unsigned xip_count;
+    xipfs_stats(&xip_bytes, &xip_count);
+    sh_printf("flash_xip: %uB (%u apps), static RAM %u/%uB\n", (unsigned)xip_bytes,
+              xip_count, (unsigned)elf_xip_ram_used(), (unsigned)xipfs_ram_reserved());
 }
 
 static void cmd_df(int argc, char *argv[])

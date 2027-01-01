@@ -293,9 +293,12 @@ def package(
                     data = cipher
                     encrypted.unlink()
                 image[address:address + len(data)] = data
-            result = tmp / "flash.bin"
-            result.write_bytes(image)
-            result.replace(out)
+            # Atomic publication must use a temporary file on the output filesystem.
+            # DYAD_WORKSPACE can be on a different mount.
+            with TemporaryDirectory(prefix=".dyad-image-", dir=out.parent) as publish:
+                result = Path(publish) / "flash.bin"
+                result.write_bytes(image)
+                result.replace(out)
         finally:
             for p in temp_keys:
                 _wipe_file(p)

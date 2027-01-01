@@ -77,9 +77,11 @@ void pm_runtime_put(unsigned id) { assert(pm_refs[id] > 0); pm_refs[id]--; }
 void comp_reinit(struct completion *c) { c->done = 0; }
 void comp_complete_all(struct completion *c) { c->done = 1; }
 int comp_wait_timeout(struct completion *c, ktime_t t) { return c->done ? 0 : -ETIMEDOUT; }
-void *psram_base(void) { return NULL; }
-size_t psram_size(void) { return 0; }
-void cache_sync_range(void *addr, size_t n, int flags) {}
+static bool fake_psram;
+static unsigned wb_count, inv_count;
+void *psram_base(void) { return fake_psram ? (void *)(uintptr_t)PSRAM_DADDR_BASE : NULL; }
+size_t psram_size(void) { return fake_psram ? 2u * 1024u * 1024u : 0; }
+void cache_sync_range(void *addr, size_t n, int flags) { if (flags & DYAD_CACHE_WB_D) wb_count++; if (flags & DYAD_CACHE_INV_D) inv_count++; }
 void trace_record_event(uint16_t type, uint8_t subsys, uint32_t arg0, uint32_t arg1) {}
 
 static void test_timer(void)
@@ -175,6 +177,42 @@ static void test_dma_periph_chain(void)
     puts("[PASS] GDMA contiguous transfers form complete chains and reject invalid duplex requests");
 }
 
+static void rx_callback(int ch, enum gdma_dir dir, int rc, void *arg)
+{
+    assert(ch == 0 && dir == GDMA_DIR_RX && rc == 0);
+    assert(inv_count == 2 && rx_done[0].done);
+    *(bool *)arg = true;
+}
+
+static void test_psram_dma(void)
+{
+    fake_psram = true;
+    void *rx = (void *)(uintptr_t)PSRAM_DADDR_BASE;
+    void *tx = (void *)(uintptr_t)(PSRAM_DADDR_BASE + 4096u);
+    const void *sram = (const void *)(uintptr_t)0x3fc90000u;
+    gdma_psram_ready = gdma_psram2psram_ready = false;
+    assert(!gdma_addr_dma_ok(rx, 256) && !gdma_can_use(rx, sram, 256));
+    gdma_psram_ready = true;
+    assert(gdma_addr_dma_ok(rx, 256) && !gdma_addr_dma_ok(rx, 31));
+    assert(gdma_can_use(rx, sram, 256) && !gdma_can_use(rx, tx, 256));
+    gdma_psram2psram_ready = true;
+    assert(gdma_can_use(rx, tx, 256));
+    assert(!gdma_can_use(rx, (uint8_t *)rx + 32, 256));
+    struct gdma_sg_item sg = { rx, 256 };
+    assert(gdma_periph_start_sg(0, GDMA_DIR_RX, GDMA_PERI_SPI2, &sg, 1, true) == -EOPNOTSUPP);
+    wb_count = inv_count = 0;
+    bool called = false;
+    assert(gdma_set_callback(0, GDMA_DIR_RX, rx_callback, &called) == 0);
+    assert(gdma_periph_start(0, GDMA_PERI_SPI2, rx, 256, NULL, 0) == 0);
+    assert(wb_count == 1 && inv_count == 1);
+    *reg(GDMA_IN_INT_ST(0)) = BIT(1);
+    gdma_rx_isr((void *)(uintptr_t)0);
+    assert(called);
+    assert(gdma_periph_wait(0, true, false) == 0 && inv_count == 2);
+    assert(gdma_set_callback(0, GDMA_DIR_RX, NULL, NULL) == 0);
+    puts("[PASS] GDMA PSRAM eligibility, P2P gate, and RX cache synchronization before callback");
+}
+
 static void test_wcl_readback(void)
 {
     assert(wcl_address_readback(0x4038ff24, 0x4038ff24, false));
@@ -197,5 +235,6 @@ int main(void)
     test_dma_copy_teardown();
     test_dma();
     test_dma_periph_chain();
+    test_psram_dma();
     return 0;
 }

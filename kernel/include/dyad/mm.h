@@ -88,17 +88,33 @@ int    slab_free(void *ptr);
 size_t slab_alloc_size(const void *ptr);
 size_t slab_stats(struct dyad_slab_class_stat *out, size_t max_classes);
 
+#define PSRAM_DADDR_BASE 0x3c080000u
+#define PSRAM_IADDR_BASE 0x42080000u
+#define PSRAM_I_D_OFFSET (PSRAM_IADDR_BASE - PSRAM_DADDR_BASE)
+#define PSRAM_MMU_MAX_SIZE (0x42a00000u - PSRAM_IADDR_BASE) /* 9.5 MiB below kernel IROM */
+
 int    psram_init(void);
 bool   psram_available(void);
+bool   psram_exec_available(void);
 bool   psram_is_octal(void);
+uint32_t psram_freq_mhz(void);
 void  *psram_base(void);
+void  *psram_exec_base(void);
 size_t psram_size(void);
+void  *psram_data_to_exec(const void *dptr);
+void  *psram_exec_to_data(const void *iptr);
+void   psram_sync_exec(void *dptr, size_t len);
+void  *psram_alloc_exec(size_t size, size_t align, void **exec_out);
+void   psram_account_exec(void *dptr);
+void   psram_free_exec(void *dptr);
+void   psram_exec_stats(size_t *bytes_out, uint32_t *count_out);
 
 /* Local memory regions (process-owned) */
 int region_create(int owner, size_t size, uint32_t flags);
 int region_read(int owner, uint32_t handle, size_t offset, void *dst, size_t size);
 int region_write(int owner, uint32_t handle, size_t offset, const void *src, size_t size);
 int region_destroy(int owner, uint32_t handle);
+int region_destroy_sized(int owner, uint32_t handle, size_t *size_out);
 void region_destroy_owner(int owner);
 bool region_owner_has_allocations(int owner);
 int region_info(int owner, uint32_t handle, struct dyad_region_info *out);
